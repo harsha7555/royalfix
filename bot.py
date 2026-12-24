@@ -75,6 +75,48 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s IST %(levelname)s %(
 logger = logging.getLogger("ROYAL_BOT_REDDY")
 
 
+def _empty_charges_summary() -> Dict[str, float]:
+    return {
+        "brokerage": 0.0,
+        "stt": 0.0,
+        "exchange_txn": 0.0,
+        "stamp_duty": 0.0,
+        "sebi_ipft": 0.0,
+        "gst": 0.0,
+        "total": 0.0,
+    }
+
+
+def _calc_trade_charges(symbol: str, side: str, turnover: float) -> Dict[str, float]:
+    sym = str(symbol or "").upper()
+    leg = str(side or "").upper()
+    amt = max(float(turnover or 0.0), 0.0)
+    brokerage = FEE_PER_ORDER
+    txn_rate = 0.000325 if sym == "SENSEX" else 0.0003553
+    exchange_txn = amt * txn_rate
+    sebi = amt * 0.000001
+    ipft = (amt / 10000000.0) * 0.01
+    sebi_ipft = sebi + ipft
+    stt = amt * 0.0015 if leg == "SELL" else 0.0
+    stamp_duty = amt * 0.00003 if leg == "BUY" else 0.0
+    gst = 0.18 * (brokerage + exchange_txn + sebi_ipft)
+    total = brokerage + stt + exchange_txn + stamp_duty + sebi_ipft + gst
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "stamp_duty": round(stamp_duty, 2),
+        "sebi_ipft": round(sebi_ipft, 2),
+        "gst": round(gst, 2),
+        "total": round(total, 2),
+    }
+
+
+def _accumulate_charges(summary: Dict[str, float], leg_charges: Dict[str, float]) -> None:
+    for key in ("brokerage", "stt", "exchange_txn", "stamp_duty", "sebi_ipft", "gst", "total"):
+        summary[key] = round(float(summary.get(key) or 0.0) + float(leg_charges.get(key) or 0.0), 2)
+
+
 def _parse_bool(val: Optional[str], default: bool = True) -> bool:
     if val is None or not str(val).strip():
         return default
@@ -242,7 +284,8 @@ def _select_option_contract(
         live_ltp = _fetch_live_option_ltp(inst_key, token)
         if live_ltp is None or live_ltp <= 0.0:
             continue
-        if (live_ltp * lot + FEE_PER_ORDER) > cash_available:
+        buy_charges = _calc_trade_charges(symbol, "BUY", live_ltp * lot)
+        if (live_ltp * lot + buy_charges["total"]) > cash_available:
             continue
         delta, theta = _bs_greeks(spot, strike_f, max(dte, 1) / 365.0, iv, side)
         if theta < float(cfg["max_theta"]) and dte <= 1:
@@ -298,6 +341,7 @@ def _load_state(capital_default: float) -> Dict[str, Any]:
         "unrealized_pnl": 0.0,
         "pnl": 0.0,
         "fees_paid": 0.0,
+        "charges_summary": _empty_charges_summary(),
         "total_trades": 0,
         "open_positions": [],
         "executions": [],
@@ -316,6 +360,8 @@ def _load_state(capital_default: float) -> Dict[str, Any]:
             return base
         for k, v in base.items():
             data.setdefault(k, v)
+        if not isinstance(data.get("charges_summary"), dict):
+            data["charges_summary"] = _empty_charges_summary()
         return data
     except Exception:
         return base
@@ -465,13 +511,27 @@ def main() -> None:
         if should_exit:
             if EXEC_MODE == "SANDBOX" and sandbox_token:
                 _place_sandbox_order_v3(str(pos.get("instrument_key") or ""), int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
+            sell_turnover = ltp * int(pos["qty"])
+            sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
+            _accumulate_charges(state["charges_summary"], sell_charges)
             gross = (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
-            net = gross - FEE_PER_ORDER
-            state["cash"] = float(state["cash"]) + (ltp * int(pos["qty"])) - FEE_PER_ORDER
-            state["fees_paid"] = float(state["fees_paid"]) + FEE_PER_ORDER
+            net = gross - sell_charges["total"]
+            state["cash"] = float(state["cash"]) + sell_turnover - sell_charges["total"]
+            state["fees_paid"] = float(state["charges_summary"]["total"])
             state["realized_pnl"] = float(state["realized_pnl"]) + net
             reason_suffix = f" {exit_reason}" if exit_reason else ""
-            state["executions"].append({"symbol": pos["symbol"], "side": pos["side"], "status": exit_status, "order_id": pos["order_id"], "detail": f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix}"})
+            state["executions"].append({
+                "symbol": pos["symbol"],
+                "side": pos["side"],
+                "status": exit_status,
+                "order_id": pos["order_id"],
+                "detail": (
+                    f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix} "
+                    f"fee=₹{sell_charges['total']:.2f} (brok={sell_charges['brokerage']:.2f} "
+                    f"stt={sell_charges['stt']:.2f} exch={sell_charges['exchange_txn']:.2f} "
+                    f"sebi={sell_charges['sebi_ipft']:.2f} gst={sell_charges['gst']:.2f})"
+                ),
+            })
         else:
             unrealized += (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
             remaining_positions.append(pos)
@@ -517,7 +577,8 @@ def main() -> None:
                 continue
             qty, prem = int(cinfo["qty"]), float(cinfo["premium"])
             notional = qty * prem
-            if (current_exposure + notional) > max_exposure:
+            buy_charges = _calc_trade_charges(sym, "BUY", notional)
+            if (current_exposure + notional) > max_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
                 continue
             order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
             status = "PAPER_EXEC"
@@ -526,14 +587,26 @@ def main() -> None:
                 if oid:
                     order_id = oid
                     status = "SANDBOX_EXEC"
-            state["cash"] = float(state["cash"]) - notional - FEE_PER_ORDER
-            state["fees_paid"] = float(state["fees_paid"]) + FEE_PER_ORDER
+            _accumulate_charges(state["charges_summary"], buy_charges)
+            state["cash"] = float(state["cash"]) - notional - buy_charges["total"]
+            state["fees_paid"] = float(state["charges_summary"]["total"])
             state["total_trades"] += 1
             executed_this_tick += 1
             current_exposure += notional
             open_symbols.add(sym)
             state.setdefault("last_trade_ts", {})[sym] = now_ts
-            state["executions"].append({"symbol": sym, "side": choice.side, "status": status, "order_id": order_id, "detail": f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}]"})
+            state["executions"].append({
+                "symbol": sym,
+                "side": choice.side,
+                "status": status,
+                "order_id": order_id,
+                "detail": (
+                    f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}] "
+                    f"fee=₹{buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
+                    f"exch={buy_charges['exchange_txn']:.2f} stamp={buy_charges['stamp_duty']:.2f} "
+                    f"sebi={buy_charges['sebi_ipft']:.2f} gst={buy_charges['gst']:.2f})"
+                ),
+            })
             base_trail = float(plan_cfg.base_trail_pct) if plan_cfg else TRAILING_STOP_PCT
             state["open_positions"].append({
                 "symbol": sym, "side": choice.side, "qty": qty, "contract": cinfo["contract"],
@@ -544,21 +617,45 @@ def main() -> None:
 
     state["unrealized_pnl"] = unrealized
     state["pnl"] = float(state["realized_pnl"]) + unrealized
+    state["fees_paid"] = float(state["charges_summary"]["total"])
     state["executions"] = state["executions"][-20:]
 
     if executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
+        cs = state["charges_summary"]
+        executions_for_card = list(reversed(state["executions"]))
+        eod_summary_text = ""
+        if stage == "EOD":
+            eod_summary_text = (
+                f"Trades={state['total_trades']}/{max_trades} | TotalCharges=₹{cs['total']:.2f} "
+                f"(Brok=₹{cs['brokerage']:.2f}, STT=₹{cs['stt']:.2f}, Exch=₹{cs['exchange_txn']:.2f}, "
+                f"Stamp=₹{cs['stamp_duty']:.2f}, SEBI/IPFT=₹{cs['sebi_ipft']:.2f}, GST=₹{cs['gst']:.2f})"
+            )
+            executions_for_card.append({
+                "symbol": "EOD",
+                "side": "CHARGES",
+                "status": "SUMMARY",
+                "order_id": "",
+                "detail": eod_summary_text,
+            })
         card_payload = {
             "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
-            "subtitle": f"Mode={EXEC_MODE} | Stage={stage} | NSE={cal_reason} | Cash: INR {state['cash']:,.0f} | Fees: INR {state['fees_paid']:.0f}",
+            "subtitle": (
+                f"Mode={EXEC_MODE} | Stage={stage} | NSE={cal_reason} | "
+                f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
+                f"Charges: INR {cs['total']:.2f}"
+            ),
             "exec_mode": EXEC_MODE,
             "capital": state["starting_capital"],
             "pnl": state["pnl"],
             "trades": f"{state['total_trades']}/{max_trades}",
             "loss_halt_limit": effective_max_loss,
-            "executions": list(reversed(state["executions"])),
+            "executions": executions_for_card,
         }
         img_path = render_audit_card(str(CARD_PATH), card_payload)
-        _send_telegram_photo(tg_token, tg_targets, img_path, f"Royal Bot ({now.strftime('%H:%M IST')}, {EXEC_MODE}/{cal_reason}) PnL=₹{state['pnl']:+.0f}")
+        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {EXEC_MODE}/{cal_reason}) PnL=₹{state['pnl']:+.0f} Charges=₹{cs['total']:.2f}"
+        if eod_summary_text:
+            caption = f"{caption} | {eod_summary_text}"
+        _send_telegram_photo(tg_token, tg_targets, img_path, caption)
         state["last_card_ts"] = now_ts
 
     _save_state(state)
