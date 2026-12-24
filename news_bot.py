@@ -108,11 +108,36 @@ def build_filtered_feed(force: bool = False) -> Dict[str, Any]:
         "date": today_str,
         "updated_at": now.isoformat(),
         "sources_count": {"NSE": len(nse_items), "MONEYCONTROL": len(mc_items)},
+        "nse_items": nse_items[:10] if nse_items else [x for x in (cached.get("nse_items") or [])[:10]],
+        "moneycontrol_items": mc_items[:10] if mc_items else [x for x in (cached.get("moneycontrol_items") or [])[:10]],
         "items": combined[:60],
     }
     NEWS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     NEWS_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
+
+
+def get_morning_brief_payload(allocated_capital: float, available_cash: float) -> Dict[str, Any]:
+    feed = build_filtered_feed(force=True)
+    items = feed.get("items") or []
+    nse_titles = [
+        x.get("title", "")
+        for x in (feed.get("nse_items") or [i for i in items if i.get("source") == "NSE"])
+        if x.get("title")
+    ][:4]
+    mc_titles = [
+        x.get("title", "")
+        for x in (feed.get("moneycontrol_items") or [i for i in items if i.get("source") == "MONEYCONTROL"])
+        if x.get("title")
+    ][:4]
+    return {
+        "greeting": "Good morning",
+        "date": feed.get("date") or datetime.now(IST).strftime("%Y-%m-%d"),
+        "allocated_capital": float(allocated_capital),
+        "available_cash": float(available_cash),
+        "nse_headlines": nse_titles or ["No fresh NSE headlines (fallback/cache empty)"],
+        "moneycontrol_headlines": mc_titles or ["No fresh Moneycontrol headlines (fallback/cache empty)"],
+    }
 
 
 def load_latest_news_for_symbol(symbol: str) -> Dict[str, Any]:
