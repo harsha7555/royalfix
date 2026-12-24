@@ -468,4 +468,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if _parse_bool(os.getenv("ROYAL_CONTINUOUS"), False):
+        interval = max(5, int(os.getenv("ROYAL_LOOP_INTERVAL_SEC", "15")))
+        end_parts = (os.getenv("ROYAL_END_LOOP_TIME") or "15:30").split(":")
+        end_hhmm = (int(end_parts[0]), int(end_parts[1]))
+        while True:
+            main()
+            now_loop = datetime.now(IST)
+            if (now_loop.hour, now_loop.minute) >= end_hhmm:
+                break
+            time.sleep(interval)
+    else:
+        main()
