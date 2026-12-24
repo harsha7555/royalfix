@@ -47,24 +47,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Check Telegram secret presence
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_CHANNEL_CHAT_ID: ${{ secrets.TELEGRAM_CHANNEL_CHAT_ID }}
-          TELEGRAM_GROUP_CHAT_ID: ${{ secrets.TELEGRAM_GROUP_CHAT_ID }}
-          TELEGRAM_GROUP_CHANNELS_CHAT_IDS: ${{ secrets.TELEGRAM_GROUP_CHANNELS_CHAT_IDS }}
-          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
-        run: |
-          for k in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_CHANNEL_CHAT_ID TELEGRAM_GROUP_CHAT_ID TELEGRAM_GROUP_CHANNELS_CHAT_IDS TELEGRAM_MESSAGE_THREAD_ID; do
-            v="${!k}"
-            if [ -z "$v" ]; then
-              echo "$k: EMPTY"
-            else
-              echo "$k: SET (len=${#v})"
-            fi
-          done
-
       - name: Run Royal Bot
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
@@ -76,9 +58,6 @@ jobs:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_CHANNEL_CHAT_ID: ${{ secrets.TELEGRAM_CHANNEL_CHAT_ID }}
-          TELEGRAM_GROUP_CHAT_ID: ${{ secrets.TELEGRAM_GROUP_CHAT_ID }}
-          TELEGRAM_GROUP_CHANNELS_CHAT_IDS: ${{ secrets.TELEGRAM_GROUP_CHANNELS_CHAT_IDS }}
-          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
         run: |
           python bot.py
