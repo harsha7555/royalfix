@@ -4,15 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode (MORNING, CYCLE, EOD)"
-        required: false
+        description: "Run mode"
+        required: true
         default: "CYCLE"
-        type: string
+        type: choice
+        options:
+          - MORNING
+          - CYCLE
+          - EOD
       exec_mode:
-        description: "Execution mode (PAPER or SANDBOX)"
-        required: false
+        description: "Execution mode"
+        required: true
         default: "PAPER"
-        type: string
+        type: choice
+        options:
+          - PAPER
+          - SANDBOX
   schedule:
     # 03:45 UTC = 09:15 IST (Monday to Friday)
     - cron: "45 3 * * 1-5"
@@ -33,15 +40,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install requests
-          fi
+          pip install -r requirements.txt
 
       - name: Run Royal Bot
         env:
@@ -52,5 +56,7 @@ jobs:
           ROYAL_CARD_PATH: /tmp/royal_audit_card.png
           ROYAL_MORNING_CARD_PATH: /tmp/royal_morning_brief.png
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python bot.py
