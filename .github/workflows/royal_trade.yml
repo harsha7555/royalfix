@@ -1,43 +1,34 @@
-name: Royal Bot Continuous Live Paper Trading
+name: Royal Bot Reddy
 
 on:
   schedule:
-    # Mon-Fri 09:15 IST -> 03:45 UTC
+    # 08:45 IST (03:15 UTC) Mon-Fri — MORNING (warmup, news brief, Good morning PNG)
+    - cron: "15 3 * * 1-5"
+    # 09:15–15:10 IST (03:45–09:40 UTC) Mon-Fri — CYCLE every 5 mins (entries & exits)
     - cron: "45 3 * * 1-5"
+    - cron: "*/5 4-9 * * 1-5"
+    # 15:15 IST (09:45 UTC) Mon-Fri — EOD (forced square-off & closing audit card)
+    - cron: "45 9 * * 1-5"
   workflow_dispatch:
     inputs:
       stage:
-        description: "Run stage (MORNING, BRIEF, CYCLE, EOD)"
-        required: false
+        description: "Stage to run"
+        required: true
         default: "CYCLE"
-      exec_mode:
-        description: "Execution mode (PAPER)"
-        required: false
-        default: "PAPER"
-      loop_interval_sec:
-        description: "Seconds between live ticks"
-        required: false
-        default: "15"
+        type: choice
+        options:
+          - MORNING
+          - CYCLE
+          - EOD
+
+concurrency:
+  group: royal-bot-state
+  cancel-in-progress: false
 
 jobs:
-  run_royal_bot_continuous:
+  run-royal-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      TZ: Asia/Kolkata
-      ROYAL_STATE_PATH: /tmp/royal_bot_state.json
-      ROYAL_PROPOSALS_PATH: /tmp/royal_proposals.json
-      ROYAL_CARD_PATH: /tmp/royal_audit_card.png
-      ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
-      ROYAL_CONTINUOUS: "true"
-      ROYAL_LOOP_INTERVAL_SEC: ${{ github.event.inputs.loop_interval_sec || '15' }}
-      ROYAL_START_LOOP_TIME: "09:15"
-      ROYAL_END_LOOP_TIME: "15:30"
-      UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -50,63 +41,70 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
+          pip install --upgrade pip
           pip install requests pillow
 
-      - name: Run continuous Royal Bot loop (09:15 to 15:30 IST)
-        env:
-          ROYAL_STAGE: ${{ github.event.inputs.stage || 'CYCLE' }}
+      - name: Compute IST date and strict stage
+        id: meta
         run: |
-          python - <<'EOF'
-          import json, os, subprocess, sys, time
+          python - << 'EOF'
+          import os
           from datetime import datetime
-          from pathlib import Path
           from zoneinfo import ZoneInfo
-          from upstox_data import merge_proposals
 
-          IST = ZoneInfo("Asia/Kolkata")
-          producers = [
-              "nifty_producer.py",
-              "banknifty_producer.py",
-              "midcpnifty_producer.py",
-              "sensex_producer.py",
-          ]
-          interval = max(5, int(os.getenv("ROYAL_LOOP_INTERVAL_SEC", "15")))
-          start_h, start_m = [int(x) for x in os.getenv("ROYAL_START_LOOP_TIME", "09:15").split(":")]
-          end_h, end_m = [int(x) for x in os.getenv("ROYAL_END_LOOP_TIME", "15:30").split(":")]
-          out_path = Path(os.environ["ROYAL_PROPOSALS_PATH"])
-          out_path.parent.mkdir(parents=True, exist_ok=True)
+          now = datetime.now(ZoneInfo("Asia/Kolkata"))
+          today = now.strftime("%Y-%m-%d")
+          event = os.getenv("GITHUB_EVENT_NAME", "")
+          manual_stage = os.getenv("INPUT_STAGE", "").strip().upper()
 
-          while True:
-              now = datetime.now(IST)
-              if (now.hour, now.minute) < (start_h, start_m):
-                  time.sleep(min(interval, 30))
-                  continue
+          if event == "workflow_dispatch" and manual_stage in ("MORNING", "CYCLE", "EOD"):
+              stage = manual_stage
+          else:
+              hhmm = (now.hour, now.minute)
+              if hhmm < (9, 15):
+                  stage = "MORNING"
+              elif hhmm >= (15, 15):
+                  stage = "EOD"
+              else:
+                  stage = "CYCLE"
 
-              raw = []
-              for script in producers:
-                  res = subprocess.run([sys.executable, script], capture_output=True, text=True)
-                  if res.returncode != 0:
-                      print(f"[{now.strftime('%H:%M:%S IST')}] ERR {script}: {res.stderr.strip()}", file=sys.stderr, flush=True)
-                      continue
-                  try:
-                      raw.append(json.loads(res.stdout.strip().splitlines()[-1]))
-                  except Exception as exc:
-                      print(f"[{now.strftime('%H:%M:%S IST')}] PARSE_ERR {script}: {exc}", file=sys.stderr, flush=True)
-
-              merged = merge_proposals(raw, out_path)
-              print(f"[{now.strftime('%H:%M:%S IST')}] Merged {len(merged)} proposals -> {out_path}", flush=True)
-
-              bot_res = subprocess.run([sys.executable, "bot.py"], text=True)
-              if bot_res.returncode != 0:
-                  print(f"[{now.strftime('%H:%M:%S IST')}] BOT_ERR rc={bot_res.returncode}", file=sys.stderr, flush=True)
-
-              now_after = datetime.now(IST)
-              if (now_after.hour, now_after.minute) >= (end_h, end_m):
-                  env = dict(os.environ)
-                  env["ROYAL_STAGE"] = "EOD"
-                  subprocess.run([sys.executable, "bot.py"], env=env, text=True)
-                  break
-
-              time.sleep(interval)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"ist_date={today}\n")
+              fh.write(f"stage={stage}\n")
+          print(f"Resolved IST date={today}, stage={stage}")
           EOF
+        env:
+          INPUT_STAGE: ${{ github.event.inputs.stage }}
+
+      - name: Restore daily state & proposals
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/royal_bot_state.json
+            /tmp/royal_proposals.json
+          key: royal-bot-state-${{ steps.meta.outputs.ist_date }}-${{ github.run_id }}
+          restore-keys: |
+            royal-bot-state-${{ steps.meta.outputs.ist_date }}-
+
+      - name: Run Royal Bot
+        env:
+          ROYAL_STAGE: ${{ steps.meta.outputs.stage }}
+          ROYAL_EXEC_MODE: ${{ vars.ROYAL_EXEC_MODE || 'PAPER' }}
+          ROYAL_CAPITAL: ${{ vars.ROYAL_CAPITAL || '100000' }}
+          ROYAL_STATE_PATH: /tmp/royal_bot_state.json
+          ROYAL_PROPOSALS_PATH: /tmp/royal_proposals.json
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+        run: python bot.py
+
+      - name: Save daily state & proposals
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/royal_bot_state.json
+            /tmp/royal_proposals.json
+          key: royal-bot-state-${{ steps.meta.outputs.ist_date }}-${{ github.run_id }}
