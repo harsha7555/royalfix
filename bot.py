@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from royal_audit_card import render_audit_card
+from plan_b_structural import check_plan_b_exit
 from rule_a_daily_plan import RULE_A_INDEX_PLAN, get_rule_a_window
 from strategy_router import auto_select_strategy
 from news_bot import (
@@ -270,7 +271,15 @@ def _load_proposals() -> List[Dict[str, Any]]:
         return []
     try:
         raw = json.loads(PROPOSALS_PATH.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            return []
+        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl", "fii_consecutive_dump_days")
+        for item in raw:
+            if isinstance(item, dict):
+                missing = [k for k in expected_keys if k not in item]
+                if missing:
+                    logger.warning("Producer payload missing optional keys for %s: %s", item.get("symbol"), ", ".join(missing))
+        return raw
     except Exception:
         return []
 
@@ -431,9 +440,29 @@ def main() -> None:
         peak = max(float(pos.get("peak_ltp", pos["entry_ltp"])), ltp)
         pos["peak_ltp"] = peak
         pos["last_ltp"] = ltp
-        trail_pct = max(LONG_RUN_TRAILING_STOP_PCT, TRAILING_STOP_PCT) if pos.get("long_run") else TRAILING_STOP_PCT
-        trail_stop = peak * (1.0 - trail_pct / 100.0)
-        if force_square_off or ltp <= trail_stop:
+        use_plan_b_exits = bool(pos.get("use_plan_b_exits", False))
+        should_exit = False
+        exit_status = "PAPER_EXIT"
+        exit_reason = ""
+
+        if force_square_off:
+            should_exit = True
+            exit_status = "SQUARED_OFF"
+            exit_reason = "EOD_OR_HOLIDAY"
+        elif use_plan_b_exits:
+            should_exit, exit_reason = check_plan_b_exit(float(pos["entry_ltp"]), peak, ltp)
+            if should_exit:
+                exit_status = "PLAN_B_EXIT"
+        else:
+            sym_plan = RULE_A_INDEX_PLAN.get(str(pos.get("symbol") or "").upper())
+            base_trail = float(pos.get("trail_pct") or (sym_plan.base_trail_pct if sym_plan else TRAILING_STOP_PCT))
+            trail_pct = max(LONG_RUN_TRAILING_STOP_PCT, base_trail) if pos.get("long_run") else base_trail
+            trail_stop = peak * (1.0 - trail_pct / 100.0)
+            if ltp <= trail_stop:
+                should_exit = True
+                exit_reason = f"TRAIL_{trail_pct:.1f}%"
+
+        if should_exit:
             if EXEC_MODE == "SANDBOX" and sandbox_token:
                 _place_sandbox_order_v3(str(pos.get("instrument_key") or ""), int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
             gross = (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
@@ -441,7 +470,8 @@ def main() -> None:
             state["cash"] = float(state["cash"]) + (ltp * int(pos["qty"])) - FEE_PER_ORDER
             state["fees_paid"] = float(state["fees_paid"]) + FEE_PER_ORDER
             state["realized_pnl"] = float(state["realized_pnl"]) + net
-            state["executions"].append({"symbol": pos["symbol"], "side": pos["side"], "status": "SQUARED_OFF" if force_square_off else "PAPER_EXIT", "order_id": pos["order_id"], "detail": f"exit @{ltp:.2f} net={net:+.2f}"})
+            reason_suffix = f" {exit_reason}" if exit_reason else ""
+            state["executions"].append({"symbol": pos["symbol"], "side": pos["side"], "status": exit_status, "order_id": pos["order_id"], "detail": f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix}"})
         else:
             unrealized += (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
             remaining_positions.append(pos)
@@ -478,6 +508,10 @@ def main() -> None:
             choice = auto_select_strategy(p, now_ts=now_ts, rule_a_long_run=rule_a_long_run, long_run_trail_pct=LONG_RUN_TRAILING_STOP_PCT)
             if not choice.approved:
                 continue
+            plan_cfg = RULE_A_INDEX_PLAN.get(sym)
+            adx_val = float(p.get("adx_10") or 0.0)
+            if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
+                continue
             cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token)
             if not cinfo:
                 continue
@@ -499,11 +533,13 @@ def main() -> None:
             current_exposure += notional
             open_symbols.add(sym)
             state.setdefault("last_trade_ts", {})[sym] = now_ts
-            state["executions"].append({"symbol": sym, "side": choice.side, "status": status, "order_id": order_id, "detail": f"{cinfo['contract']} qty={qty} @{prem:.2f}"})
+            state["executions"].append({"symbol": sym, "side": choice.side, "status": status, "order_id": order_id, "detail": f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}]"})
+            base_trail = float(plan_cfg.base_trail_pct) if plan_cfg else TRAILING_STOP_PCT
             state["open_positions"].append({
                 "symbol": sym, "side": choice.side, "qty": qty, "contract": cinfo["contract"],
                 "instrument_key": cinfo["instrument_key"], "entry_ltp": prem, "peak_ltp": prem,
-                "last_ltp": prem, "long_run": choice.long_run, "order_id": order_id,
+                "last_ltp": prem, "long_run": choice.long_run, "plan_name": choice.plan_name,
+                "use_plan_b_exits": choice.use_plan_b_exits, "trail_pct": base_trail, "order_id": order_id,
             })
 
     state["unrealized_pnl"] = unrealized
