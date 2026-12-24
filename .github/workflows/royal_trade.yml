@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode"
+        description: "Run stage"
         required: true
         default: "CYCLE"
         type: choice
         options:
           - MORNING
+          - BRIEF
           - CYCLE
           - EOD
       exec_mode:
@@ -49,13 +50,23 @@ jobs:
 
       - name: Run Royal Bot
         env:
+          ROYAL_STAGE: ${{ github.event.inputs.mode || 'CYCLE' }}
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
-          ROYAL_RUN_MODE: ${{ github.event.inputs.mode || 'CYCLE' }}
+          ROYAL_CAPITAL: ${{ vars.ROYAL_CAPITAL || '100000' }}
+          ROYAL_MAX_TRADES: ${{ vars.ROYAL_MAX_TRADES || '15' }}
+          ROYAL_MIN_CONV: ${{ vars.ROYAL_MIN_CONV || '60.0' }}
+          ROYAL_ALLOW_NEW_ENTRIES: ${{ vars.ROYAL_ALLOW_NEW_ENTRIES || 'true' }}
+          ROYAL_SQUARE_OFF_TIME: ${{ vars.ROYAL_SQUARE_OFF_TIME || '15:15' }}
+          ROYAL_FEE_PER_ORDER: ${{ vars.ROYAL_FEE_PER_ORDER || '20.0' }}
+          ROYAL_WARMUP_ENABLED: ${{ vars.ROYAL_WARMUP_ENABLED || 'true' }}
+          ROYAL_REFRESH_NEWS: ${{ vars.ROYAL_REFRESH_NEWS || 'true' }}
+          NSE_EXTRA_HOLIDAYS: ${{ vars.NSE_EXTRA_HOLIDAYS || '' }}
           ROYAL_PROPOSALS_PATH: /tmp/royal_proposals.json
           ROYAL_STATE_PATH: /tmp/royal_bot_state.json
           ROYAL_CARD_PATH: /tmp/royal_audit_card.png
           ROYAL_MORNING_CARD_PATH: /tmp/royal_morning_brief.png
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
