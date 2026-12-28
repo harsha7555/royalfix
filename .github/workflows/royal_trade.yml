@@ -86,7 +86,9 @@ jobs:
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
+          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -97,7 +99,7 @@ jobs:
 
           STAGE="${{ github.event.inputs.mode || 'MORNING' }}"
           if [ "$STAGE" = "MORNING" ] || [ "$STAGE" = "BRIEF" ]; then
-            python bot.py --stage BRIEF --exec-mode "$ROYAL_EXEC_MODE" || true
+            ROYAL_STAGE=BRIEF python bot.py --stage BRIEF --exec-mode "$ROYAL_EXEC_MODE" || true
           fi
 
           if [ "$STAGE" = "EOD" ]; then
@@ -125,7 +127,7 @@ jobs:
               fi
             done
 
-            python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
+            ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
             if [ "$TEST_ONCE" = "true" ]; then
               echo "TEST_ONCE enabled; exiting morning loop after 1 cycle."
@@ -182,7 +184,9 @@ jobs:
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
+          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -210,7 +214,7 @@ jobs:
               fi
             done
 
-            python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
+            ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
             if [ "$TEST_ONCE" = "true" ]; then
               echo "TEST_ONCE enabled; exiting afternoon loop after 1 cycle."
@@ -267,12 +271,13 @@ jobs:
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
-          python bot.py --stage EOD --exec-mode "$ROYAL_EXEC_MODE"
+          ROYAL_STAGE=EOD python bot.py --stage EOD --exec-mode "$ROYAL_EXEC_MODE"
           ls -lh artifacts/ || true
 
       - name: Upload final EOD artifacts
