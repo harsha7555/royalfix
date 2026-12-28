@@ -1,28 +1,38 @@
-name: Royal Trade Bot
+name: \
+  Royal Trade Bot
 
 on:
-  workflow_dispatch:
+  \
+workflow_dispatch:
     inputs:
       mode:
-        description: "Run stage"
+        \
+description: "Run stage"
         required: true
-        default: "CYCLE"
+        \
+default: "CYCLE"
         type: choice
         options:
-          - MORNING
+          \
+- MORNING
           - BRIEF
-          - CYCLE
+          -\
+ CYCLE
           - EOD
       exec_mode:
-        description: "Execution mode"
+        \
+description: "Execution mode"
         required: true
-        default: "PAPER"
+        \
+default: "PAPER"
         type: choice
         options:
-          - PAPER
+          \
+- PAPER
           - SANDBOX
   schedule:
-    # 03:45 UTC = 09:15 IST (Monday to Friday)
+    \
+# 03:45 UTC = 09:15 IST (Monday to Friday)
     - cron: "45 3 * * 1-5"
 
 permissions:
@@ -81,7 +91,23 @@ jobs:
             exit 0
           fi
           ROYAL_STAGE=MORNING ROYAL_CONTINUOUS=false python bot.py
-          ROYAL_STAGE=CYCLE ROYAL_CONTINUOUS=true ROYAL_LOOP_INTERVAL_SEC=30 ROYAL_END_LOOP_TIME=12:30 python bot.py
+          
+          # Continuous loop with producers updating state before bot.py runs
+          while true; do
+            HM=$(date +%H%M)
+            if [ "$HM" -ge 1230 ]; then break; fi
+            
+            echo "--- Generating fresh signals ---"
+            python nifty_producer.py
+            python banknifty_producer.py
+            python midcpnifty_producer.py
+            python sensex_producer.py
+
+            echo "--- Running Bot Cycle ---"
+            ROYAL_STAGE=CYCLE ROYAL_CONTINUOUS=false python bot.py
+            
+            sleep 30
+          done
 
       - name: Save intraday state
         if: always()
@@ -141,5 +167,24 @@ jobs:
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
         run: |
           export TZ="Asia/Kolkata"
-          ROYAL_STAGE=CYCLE ROYAL_CONTINUOUS=true ROYAL_LOOP_INTERVAL_SEC=30 ROYAL_END_LOOP_TIME=15:15 python bot.py
-          ROYAL_STAGE=EOD ROYAL_CONTINUOUS=false python bot.py
+
+          # Continuous afternoon loop
+          while true; do
+            HM=$(date +%H%M)
+            if [ "$HM" -ge 1530 ]; then break; fi
+            if [ "$HM" -ge 1515 ]; then
+              ROYAL_STAGE=EOD ROYAL_CONTINUOUS=false python bot.py
+              break
+            fi
+
+            echo "--- Generating fresh signals ---"
+            python nifty_producer.py
+            python banknifty_producer.py
+            python midcpnifty_producer.py
+            python sensex_producer.py
+
+            echo "--- Running Bot Cycle ---"
+            ROYAL_STAGE=CYCLE ROYAL_CONTINUOUS=false python bot.py
+            
+            sleep 30
+          done
