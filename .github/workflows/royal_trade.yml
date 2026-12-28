@@ -21,6 +21,14 @@ on:
         options:
           - PAPER
           - SANDBOX
+      test_once:
+        description: "Run 1 cycle now (ignores 12:30/15:15 IST cutoff for testing)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
   schedule:
     # 03:45 UTC = 09:15 IST (Monday to Friday)
     - cron: "45 3 * * 1-5"
@@ -49,10 +57,10 @@ jobs:
     timeout-minutes: 210
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -77,6 +85,7 @@ jobs:
       - name: Run Morning Brief + Morning Loop (until 12:30 IST)
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
+          TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -86,17 +95,18 @@ jobs:
           set -e
           python news_bot.py || echo "WARN: news_bot.py failed (non-fatal)"
 
-          if [ "${{ github.event.inputs.mode || 'MORNING' }}" = "MORNING" ] || [ "${{ github.event.inputs.mode || 'MORNING' }}" = "BRIEF" ]; then
+          STAGE="${{ github.event.inputs.mode || 'MORNING' }}"
+          if [ "$STAGE" = "MORNING" ] || [ "$STAGE" = "BRIEF" ]; then
             python bot.py --stage BRIEF --exec-mode "$ROYAL_EXEC_MODE" || true
           fi
 
-          if [ "${{ github.event.inputs.mode || 'MORNING' }}" = "EOD" ]; then
+          if [ "$STAGE" = "EOD" ]; then
             exit 0
           fi
 
           while true; do
             NOW_HM=$(date +%H%M)
-            if [ "$NOW_HM" -ge "1230" ]; then
+            if [ "$TEST_ONCE" != "true" ] && [ "$NOW_HM" -ge "1230" ]; then
               echo "Reached 12:30 IST cutoff; ending morning loop."
               break
             fi
@@ -116,6 +126,11 @@ jobs:
             done
 
             python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
+
+            if [ "$TEST_ONCE" = "true" ]; then
+              echo "TEST_ONCE enabled; exiting morning loop after 1 cycle."
+              break
+            fi
             sleep 60
           done
 
@@ -138,10 +153,10 @@ jobs:
     timeout-minutes: 210
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -166,6 +181,7 @@ jobs:
       - name: Run Afternoon Loop (until 15:15 IST)
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
+          TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -175,7 +191,7 @@ jobs:
           set -e
           while true; do
             NOW_HM=$(date +%H%M)
-            if [ "$NOW_HM" -ge "1515" ]; then
+            if [ "$TEST_ONCE" != "true" ] && [ "$NOW_HM" -ge "1515" ]; then
               echo "Reached 15:15 IST cutoff; ending afternoon loop."
               break
             fi
@@ -195,6 +211,11 @@ jobs:
             done
 
             python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
+
+            if [ "$TEST_ONCE" = "true" ]; then
+              echo "TEST_ONCE enabled; exiting afternoon loop after 1 cycle."
+              break
+            fi
             sleep 60
           done
 
@@ -217,10 +238,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
