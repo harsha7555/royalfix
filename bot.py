@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import math
@@ -30,12 +31,7 @@ from news_bot import (
 from upstox_warmup import run_premarket_multitf_warmup
 
 IST = ZoneInfo("Asia/Kolkata")
-PROPOSALS_PATH = Path(os.getenv("ROYAL_PROPOSALS_PATH", "/tmp/royal_proposals.json"))
-STATE_PATH = Path(os.getenv("ROYAL_STATE_PATH", "/tmp/royal_bot_state.json"))
-CARD_PATH = Path(os.getenv("ROYAL_CARD_PATH", "/tmp/royal_audit_card.png"))
-MORNING_CARD_PATH = Path(os.getenv("ROYAL_MORNING_CARD_PATH", "/tmp/royal_morning_brief.png"))
 
-EXEC_MODE = (os.getenv("ROYAL_EXEC_MODE") or "PAPER").strip().upper()  # PAPER or SANDBOX
 TRAILING_STOP_PCT = float(os.getenv("ROYAL_TRAILING_STOP_PCT", "1.5"))
 LONG_RUN_TRAILING_STOP_PCT = float(os.getenv("ROYAL_LONG_RUN_TRAIL_PCT", "3.5"))
 DAILY_MAX_LOSS = float(os.getenv("ROYAL_DAILY_MAX_LOSS", "0"))
@@ -73,6 +69,14 @@ MONEYNESS_DELTA_BOUNDS: Dict[str, Tuple[float, float]] = {
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s IST %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("ROYAL_BOT_REDDY")
+
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--exec-mode", dest="exec_mode", default=None)
+    args, _ = parser.parse_known_args(argv)
+    return args
 
 
 def _empty_charges_summary() -> Dict[str, float]:
@@ -309,11 +313,11 @@ def _select_option_contract(
     return best
 
 
-def _load_proposals() -> List[Dict[str, Any]]:
-    if not PROPOSALS_PATH.exists():
+def _load_proposals(proposals_path: Path) -> List[Dict[str, Any]]:
+    if not proposals_path.exists():
         return []
     try:
-        raw = json.loads(PROPOSALS_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(proposals_path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             return []
         expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl", "fii_consecutive_dump_days")
@@ -331,7 +335,7 @@ def _resolve_daily_allocation() -> float:
     return float(os.getenv("ROYAL_CAPITAL", "100000"))
 
 
-def _load_state(capital_default: float) -> Dict[str, Any]:
+def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
     today = datetime.now(IST).strftime("%Y-%m-%d")
     base = {
         "date": today,
@@ -352,10 +356,10 @@ def _load_state(capital_default: float) -> Dict[str, Any]:
         "squared_off": False,
         "daily_loss_halted": False,
     }
-    if not STATE_PATH.exists():
+    if not state_path.exists():
         return base
     try:
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        data = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("date") != today:
             return base
         for k, v in base.items():
@@ -367,36 +371,37 @@ def _load_state(capital_default: float) -> Dict[str, Any]:
         return base
 
 
-def _save_state(state: Dict[str, Any]) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+def _save_state(state_path: Path, state: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
 def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> None:
     if not bot_token or not chat_ids:
+        logger.info("TG sendPhoto skipped: missing token or chat targets")
+        return
+    p = Path(img_path)
+    if not p.exists() or p.stat().st_size == 0:
+        logger.warning("TG sendPhoto skipped: missing or empty image %s", img_path)
         return
     url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
     for cid in chat_ids:
         try:
-            with open(img_path, "rb") as fh:
-                requests.post(url, data={"chat_id": cid.strip(), "caption": caption[:1024]}, files={"photo": fh}, timeout=20)
+            with open(p, "rb") as fh:
+                resp = requests.post(url, data={"chat_id": cid.strip(), "caption": caption[:1024]}, files={"photo": fh}, timeout=25)
+            if resp.status_code != 200:
+                logger.warning("TG sendPhoto HTTP %s for %s: %s", resp.status_code, cid, resp.text[:200])
+            else:
+                logger.info("TG sendPhoto HTTP 200 for %s", cid)
         except Exception as exc:
-            logger.warning("TG sendPhoto failed: %s", exc)
+            logger.warning("TG sendPhoto failed for %s: %s", cid, exc)
 
 
-def _render_morning_png(brief: Dict[str, Any], cal_reason: str) -> str:
-    lines = [
-        f"Good morning | NSE={cal_reason}",
-        f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f}",
-        "NSE:",
-        *[f"- {h}" for h in brief["nse_headlines"]],
-        "MONEYCONTROL:",
-        *[f"- {h}" for h in brief["moneycontrol_headlines"]],
-    ]
+def _render_morning_png(morning_card_path: Path, exec_mode: str, brief: Dict[str, Any], cal_reason: str) -> str:
     payload = {
         "title": "GOOD MORNING — ROYAL BOT BRIEF",
         "subtitle": f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f} | NSE={cal_reason}",
-        "exec_mode": EXEC_MODE,
+        "exec_mode": exec_mode,
         "capital": brief["allocated_capital"],
         "pnl": 0.0,
         "trades": "0/15",
@@ -405,30 +410,44 @@ def _render_morning_png(brief: Dict[str, Any], cal_reason: str) -> str:
         + [{"symbol": "MC", "side": "NEWS", "status": "BRIEF", "order_id": "", "detail": h} for h in brief["moneycontrol_headlines"]],
     }
     try:
-        return render_audit_card(str(MORNING_CARD_PATH), payload)
+        return render_audit_card(str(morning_card_path), payload)
     except Exception:
-        try:
-            from PIL import Image, ImageDraw
-            img = Image.new("RGB", (1280, 720), (15, 23, 42))
-            draw = ImageDraw.Draw(img)
-            y = 32
-            for line in lines:
-                draw.text((36, y), line[:110], fill=(241, 245, 249))
-                y += 38
-            MORNING_CARD_PATH.parent.mkdir(parents=True, exist_ok=True)
-            img.save(MORNING_CARD_PATH, format="PNG")
-            return str(MORNING_CARD_PATH)
-        except Exception:
-            return str(MORNING_CARD_PATH)
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (1280, 720), (15, 23, 42))
+        draw = ImageDraw.Draw(img)
+        lines = [
+            f"Good morning | NSE={cal_reason}",
+            f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f}",
+            "NSE:",
+            *[f"- {h}" for h in brief["nse_headlines"]],
+            "MONEYCONTROL:",
+            *[f"- {h}" for h in brief["moneycontrol_headlines"]],
+        ]
+        y = 32
+        for line in lines:
+            draw.text((36, y), line[:110], fill=(241, 245, 249))
+            y += 38
+        morning_card_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(morning_card_path, format="PNG")
+        return str(morning_card_path)
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    args = _parse_args(argv)
     now = datetime.now(IST)
     now_ts = time.time()
     hhmm = (now.hour, now.minute)
     today_str = now.strftime("%Y-%m-%d")
 
-    stage = (os.getenv("ROYAL_STAGE") or "CYCLE").strip().upper()
+    proposals_path = Path(os.getenv("ROYAL_PROPOSALS_PATH", "state/royal_proposals.json"))
+    state_path = Path(os.getenv("ROYAL_STATE_PATH", "state/royal_bot_state.json"))
+    card_path = Path(os.getenv("ROYAL_CARD_PATH", "artifacts/royal_audit_card.png"))
+    morning_card_path = Path(os.getenv("ROYAL_MORNING_CARD_PATH", "artifacts/royal_morning_card.png"))
+
+    stage = (args.stage or os.getenv("ROYAL_STAGE") or "CYCLE").strip().upper()
+    exec_mode = (args.exec_mode or os.getenv("ROYAL_EXEC_MODE") or "PAPER").strip().upper()
+    force_card = _parse_bool(os.getenv("ROYAL_FORCE_CARD"), False)
+
     capital = _resolve_daily_allocation()
     max_trades = min(int(os.getenv("ROYAL_MAX_TRADES", "15")), 15)
     min_conv = float(os.getenv("ROYAL_MIN_CONV", "60.0"))
@@ -440,10 +459,20 @@ def main() -> None:
     data_token = (os.getenv("UPSTOX_ACCESS_TOKEN") or "").strip()
     sandbox_token = (os.getenv("UPSTOX_SANDBOX_TOKEN") or "").strip()
     tg_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-    tg_targets = list(dict.fromkeys(x.strip() for x in [os.getenv("TELEGRAM_CHAT_ID", ""), os.getenv("TELEGRAM_GROUP_ID", "")] if x and x.strip()))
+    tg_targets = list(
+        dict.fromkeys(
+            x.strip()
+            for x in [
+                os.getenv("TELEGRAM_CHAT_ID", ""),
+                os.getenv("TELEGRAM_GROUP_ID", ""),
+                os.getenv("TELEGRAM_CHANNEL_ID", ""),
+            ]
+            if x and x.strip()
+        )
+    )
 
     is_trading_day, cal_reason = _is_nse_trading_day(now)
-    state = _load_state(capital)
+    state = _load_state(state_path, capital)
     max_loss_50_pct = float(state["starting_capital"]) * 0.50
     effective_max_loss = min(abs(DAILY_MAX_LOSS), max_loss_50_pct) if DAILY_MAX_LOSS > 0 else max_loss_50_pct
 
@@ -451,21 +480,27 @@ def main() -> None:
         for _sym, _cfg in INDEX_CONFIG.items():
             run_premarket_multitf_warmup(_sym, str(_cfg["underlier_key"]), data_token)
     if _parse_bool(os.getenv("ROYAL_REFRESH_NEWS"), True):
-        build_filtered_feed()
-    circulate_news_from_royal_bot()
+        try:
+            build_filtered_feed()
+        except Exception as exc:
+            logger.warning("build_filtered_feed failed (non-fatal): %s", exc)
+    try:
+        circulate_news_from_royal_bot()
+    except Exception as exc:
+        logger.warning("circulate_news_from_royal_bot failed (non-fatal): %s", exc)
 
     if stage in ("MORNING", "BRIEF") and state.get("morning_brief_sent_date") != today_str:
         brief = get_morning_brief_payload(float(state["starting_capital"]), float(state["cash"]))
-        morning_img = _render_morning_png(brief, cal_reason)
+        morning_img = _render_morning_png(morning_card_path, exec_mode, brief, cal_reason)
         _send_telegram_photo(
             tg_token,
             tg_targets,
             morning_img,
-            f"Good morning | Alloc=₹{brief['allocated_capital']:,.0f} Avail=₹{brief['available_cash']:,.0f}",
+            f"Good morning | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}",
         )
         state["morning_brief_sent_date"] = today_str
 
-    proposals = _load_proposals()
+    proposals = _load_proposals(proposals_path)
     valid_selected = [
         p for p in proposals
         if isinstance(p, dict)
@@ -509,7 +544,7 @@ def main() -> None:
                 exit_reason = f"TRAIL_{trail_pct:.1f}%"
 
         if should_exit:
-            if EXEC_MODE == "SANDBOX" and sandbox_token:
+            if exec_mode == "SANDBOX" and sandbox_token:
                 _place_sandbox_order_v3(str(pos.get("instrument_key") or ""), int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
             sell_turnover = ltp * int(pos["qty"])
             sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
@@ -527,7 +562,7 @@ def main() -> None:
                 "order_id": pos["order_id"],
                 "detail": (
                     f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix} "
-                    f"fee=₹{sell_charges['total']:.2f} (brok={sell_charges['brokerage']:.2f} "
+                    f"fee=INR {sell_charges['total']:.2f} (brok={sell_charges['brokerage']:.2f} "
                     f"stt={sell_charges['stt']:.2f} exch={sell_charges['exchange_txn']:.2f} "
                     f"sebi={sell_charges['sebi_ipft']:.2f} gst={sell_charges['gst']:.2f})"
                 ),
@@ -582,7 +617,7 @@ def main() -> None:
                 continue
             order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
             status = "PAPER_EXEC"
-            if EXEC_MODE == "SANDBOX" and sandbox_token:
+            if exec_mode == "SANDBOX" and sandbox_token:
                 oid = _place_sandbox_order_v3(cinfo["instrument_key"], qty, "BUY", sandbox_token, "ROYAL_ENTRY")
                 if oid:
                     order_id = oid
@@ -602,7 +637,7 @@ def main() -> None:
                 "order_id": order_id,
                 "detail": (
                     f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}] "
-                    f"fee=₹{buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
+                    f"fee=INR {buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
                     f"exch={buy_charges['exchange_txn']:.2f} stamp={buy_charges['stamp_duty']:.2f} "
                     f"sebi={buy_charges['sebi_ipft']:.2f} gst={buy_charges['gst']:.2f})"
                 ),
@@ -620,15 +655,15 @@ def main() -> None:
     state["fees_paid"] = float(state["charges_summary"]["total"])
     state["executions"] = state["executions"][-20:]
 
-    if executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
+    if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
         cs = state["charges_summary"]
         executions_for_card = list(reversed(state["executions"]))
         eod_summary_text = ""
         if stage == "EOD":
             eod_summary_text = (
-                f"Trades={state['total_trades']}/{max_trades} | TotalCharges=₹{cs['total']:.2f} "
-                f"(Brok=₹{cs['brokerage']:.2f}, STT=₹{cs['stt']:.2f}, Exch=₹{cs['exchange_txn']:.2f}, "
-                f"Stamp=₹{cs['stamp_duty']:.2f}, SEBI/IPFT=₹{cs['sebi_ipft']:.2f}, GST=₹{cs['gst']:.2f})"
+                f"Trades={state['total_trades']}/{max_trades} | TotalCharges=INR {cs['total']:.2f} "
+                f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
+                f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f})"
             )
             executions_for_card.append({
                 "symbol": "EOD",
@@ -640,25 +675,25 @@ def main() -> None:
         card_payload = {
             "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
             "subtitle": (
-                f"Mode={EXEC_MODE} | Stage={stage} | NSE={cal_reason} | "
+                f"Mode={exec_mode} | Stage={stage} | NSE={cal_reason} | "
                 f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
                 f"Charges: INR {cs['total']:.2f}"
             ),
-            "exec_mode": EXEC_MODE,
+            "exec_mode": exec_mode,
             "capital": state["starting_capital"],
             "pnl": state["pnl"],
             "trades": f"{state['total_trades']}/{max_trades}",
             "loss_halt_limit": effective_max_loss,
             "executions": executions_for_card,
         }
-        img_path = render_audit_card(str(CARD_PATH), card_payload)
-        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {EXEC_MODE}/{cal_reason}) PnL=₹{state['pnl']:+.0f} Charges=₹{cs['total']:.2f}"
+        img_path = render_audit_card(str(card_path), card_payload)
+        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {exec_mode}/{cal_reason}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
         if eod_summary_text:
             caption = f"{caption} | {eod_summary_text}"
         _send_telegram_photo(tg_token, tg_targets, img_path, caption)
         state["last_card_ts"] = now_ts
 
-    _save_state(state)
+    _save_state(state_path, state)
 
 
 if __name__ == "__main__":
