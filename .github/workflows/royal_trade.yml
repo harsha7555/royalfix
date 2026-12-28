@@ -22,9 +22,8 @@ on:
           - PAPER
           - SANDBOX
   schedule:
-    # Runs at 09:15 IST Monday to Friday
-    - cron: "15 9 * * 1-5"
-      timezone: "Asia/Kolkata"
+    # 03:45 UTC = 09:15 IST (Monday to Friday)
+    - cron: "45 3 * * 1-5"
 
 permissions:
   contents: read
@@ -86,7 +85,7 @@ jobs:
 
       - name: Save intraday state
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: royal-intraday-state
           path: state/
@@ -114,7 +113,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore intraday state
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: royal-intraday-state
           path: state/
