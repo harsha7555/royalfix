@@ -76,7 +76,7 @@ jobs:
           mkdir -p state artifacts
 
       - name: Download latest state artifact (if present)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: royal-trade-state
@@ -113,10 +113,10 @@ jobs:
 
             echo "=== Morning Cycle @ $(date '+%Y-%m-%d %H:%M:%S IST') ==="
             for prod in \
-              producers/nifty_producer.py \
-              producers/banknifty_producer.py \
-              producers/midcpnifty_producer.py \
-              producers/sensex_producer.py
+              nifty_producer.py \
+              banknifty_producer.py \
+              midcpnifty_producer.py \
+              sensex_producer.py
             do
               if [ -f "$prod" ]; then
                 python "$prod" --out "$ROYAL_PROPOSALS_PATH" || echo "WARN: $prod exited non-zero"
@@ -136,7 +136,7 @@ jobs:
 
       - name: Upload morning artifacts & state
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-state
           path: |
@@ -172,7 +172,7 @@ jobs:
           mkdir -p state artifacts
 
       - name: Restore state from morning session
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: royal-trade-state
@@ -198,10 +198,10 @@ jobs:
 
             echo "=== Afternoon Cycle @ $(date '+%Y-%m-%d %H:%M:%S IST') ==="
             for prod in \
-              producers/nifty_producer.py \
-              producers/banknifty_producer.py \
-              producers/midcpnifty_producer.py \
-              producers/sensex_producer.py
+              nifty_producer.py \
+              banknifty_producer.py \
+              midcpnifty_producer.py \
+              sensex_producer.py
             do
               if [ -f "$prod" ]; then
                 python "$prod" --out "$ROYAL_PROPOSALS_PATH" || echo "WARN: $prod exited non-zero"
@@ -221,7 +221,7 @@ jobs:
 
       - name: Upload afternoon artifacts & state
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-state
           path: |
@@ -257,7 +257,7 @@ jobs:
           mkdir -p state artifacts
 
       - name: Restore latest state
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: royal-trade-state
@@ -277,7 +277,7 @@ jobs:
 
       - name: Upload final EOD artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-eod
           path: |
