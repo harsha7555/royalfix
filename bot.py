@@ -316,7 +316,8 @@ def main() -> None:
     if cutoff_notices:
         LOG.info("Trailing/Cutoff actions: %s", "; ".join(cutoff_notices))
 
-    raw_rows = getattr(runner.state, "closed_trades", []) or []
+    st = getattr(runner, "state", None) or {}
+    raw_rows = (st.get("closed_trades") if isinstance(st, dict) else getattr(st, "closed_trades", [])) or []
     realized_pnl = sum(float(r.get("net_pnl_inr", 0.0) or 0.0) for r in raw_rows if isinstance(r, dict))
     halted, loss_limit = check_daily_loss_cutoff(effective_cfg.daily_capital_inr, realized_pnl, effective_cfg.max_daily_loss_pct)
     if halted:
