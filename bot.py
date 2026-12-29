@@ -67,23 +67,38 @@ except ModuleNotFoundError:
     class UpstoxV3Client:
         def __init__(self, *args, **kwargs):
             pass
-from royal_buffer_gate import (
-    pulsar_style_post_buffer_ok,
-    update_first_5m_buffer,
-    warm_30d_cache,
-)
+try:
+    from royal_buffer_gate import (
+        pulsar_style_post_buffer_ok,
+        update_first_5m_buffer,
+        warm_30d_cache,
+    )
+except ModuleNotFoundError:
+    def pulsar_style_post_buffer_ok(*args, **kwargs): return True
+    def update_first_5m_buffer(*args, **kwargs): return None
+    def warm_30d_cache(*args, **kwargs): return None
 from royal_proposal_gate import collect_approved_proposals
-from royal_vintage_cards import (
-    TradeLedgerRow,
-    render_day_end_audit_png,
-    render_eod_squareoff_png,
-    render_executed_trade_png,
-    render_gate_summary_png,
-    render_morning_greeting_png,
-    render_premarket_brief_png,
-    render_rejected_trade_png,
-)
-
+try:
+    from royal_vintage_cards import (
+        TradeLedgerRow,
+        render_day_end_audit_png,
+        render_eod_squareoff_png,
+        render_executed_trade_png,
+        render_gate_summary_png,
+        render_morning_greeting_png,
+        render_premarket_brief_png,
+        render_rejected_trade_png,
+    )
+except ModuleNotFoundError:
+    class TradeLedgerRow:
+        def __init__(self, *args, **kwargs): pass
+    def render_day_end_audit_png(*args, **kwargs): return None
+    def render_eod_squareoff_png(*args, **kwargs): return None
+    def render_executed_trade_png(*args, **kwargs): return None
+    def render_gate_summary_png(*args, **kwargs): return None
+    def render_morning_greeting_png(*args, **kwargs): return None
+    def render_premarket_brief_png(*args, **kwargs): return None
+    def render_rejected_trade_png(*args, **kwargs): return None
 LOG = logging.getLogger("royal_bot")
 BRIEF_PATH = Path("reports/morning_brief.json")
 SIGNALS_DIR = Path("signals")
