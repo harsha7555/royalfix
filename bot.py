@@ -247,6 +247,14 @@ def _place_sandbox_order_v3(
         return None
 
 
+def _paper_fallback_premium(symbol: str, spot: float, proposal: Dict[str, Any]) -> float:
+    prop_ltp = float(proposal.get("ltp") or 0.0)
+    if prop_ltp > 0.0:
+        return round(prop_ltp, 2)
+    ratio = {"NIFTY": 0.008, "BANKNIFTY": 0.010, "MIDCPNIFTY": 0.009, "SENSEX": 0.009}.get(symbol, 0.009)
+    return round(max(25.0, min(spot * ratio, 900.0)), 2)
+
+
 def _select_option_contract(
     symbol: str,
     side: str,
@@ -255,6 +263,7 @@ def _select_option_contract(
     now_ist: datetime,
     cash_available: float,
     token: str,
+    exec_mode: str = "PAPER",
 ) -> Optional[Dict[str, Any]]:
     cfg = INDEX_CONFIG.get(symbol)
     if not cfg:
@@ -272,9 +281,6 @@ def _select_option_contract(
         candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
 
     contracts = _fetch_upstox_contracts(symbol, token)
-    if not contracts:
-        logger.info("SKIP %s: no Upstox option contracts returned", symbol)
-        return None
     expiry_label, dte = _next_expiry_str(symbol, now_ist.date())
     iv = float(proposal.get("iv") or 0.18)
     d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
@@ -287,23 +293,21 @@ def _select_option_contract(
             (c for c in contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
             None,
         )
-        if not matched:
-            continue
-        inst_key = str(matched.get("instrument_key") or "")
-        live_ltp = _fetch_live_option_ltp(inst_key, token)
+        inst_key = str((matched or {}).get("instrument_key") or f"PAPER|{symbol}|{int(strike)}|{side}")
+        live_ltp = _fetch_live_option_ltp(inst_key, token) if matched else None
         if live_ltp is None or live_ltp <= 0.0:
-            continue
+            if exec_mode != "PAPER":
+                continue
+            live_ltp = _paper_fallback_premium(symbol, spot, proposal)
         buy_charges = _calc_trade_charges(symbol, "BUY", live_ltp * lot)
         if (live_ltp * lot + buy_charges["total"]) > cash_available:
             continue
         delta, theta = _bs_greeks(spot, strike_f, max(dte, 1) / 365.0, iv, side)
-        if theta < float(cfg["max_theta"]) and dte <= 1:
-            continue
         delta_fit = (1.0 if d_min <= abs(delta) <= d_max else 0.5) - abs(abs(delta) - float(cfg["target_delta"]))
         score = delta_fit - abs(min(theta, 0.0)) * 0.02
         if score > best_score:
             best_score = score
-            exp_str = str(matched.get("expiry") or expiry_label)
+            exp_str = str((matched or {}).get("expiry") or expiry_label)
             best = {
                 "contract": f"{symbol} {exp_str} {int(strike)} {side}",
                 "strike": int(strike),
@@ -523,7 +527,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     unrealized = 0.0
 
     for pos in state["open_positions"]:
-        live_ltp = _fetch_live_option_ltp(str(pos.get("instrument_key") or ""), data_token)
+        inst_key = str(pos.get("instrument_key") or "")
+        live_ltp = _fetch_live_option_ltp(inst_key, data_token) if not inst_key.startswith("PAPER|") else None
         ltp = float(live_ltp or pos.get("last_ltp") or pos["entry_ltp"])
         peak = max(float(pos.get("peak_ltp", pos["entry_ltp"])), ltp)
         pos["peak_ltp"] = peak
@@ -551,8 +556,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 exit_reason = f"TRAIL_{trail_pct:.1f}%"
 
         if should_exit:
-            if exec_mode == "SANDBOX" and sandbox_token:
-                _place_sandbox_order_v3(str(pos.get("instrument_key") or ""), int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
+            if exec_mode == "SANDBOX" and sandbox_token and not inst_key.startswith("PAPER|"):
+                _place_sandbox_order_v3(inst_key, int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
             sell_turnover = ltp * int(pos["qty"])
             sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
             _accumulate_charges(state["charges_summary"], sell_charges)
@@ -618,7 +623,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and plan_cfg.min_adx > 0.0 and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
                 logger.info("SKIP %s low ADX %.2f < %.2f", sym, adx_val, plan_cfg.min_adx)
                 continue
-            cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token)
+            cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token, exec_mode=exec_mode)
             if not cinfo:
                 continue
             qty, prem = int(cinfo["qty"]), float(cinfo["premium"])
