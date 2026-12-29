@@ -1,294 +1,308 @@
-name: Royal Trade Bot
+from __future__ import annotations
 
-on:
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: "Run stage"
-        required: true
-        default: "CYCLE"
-        type: choice
-        options:
-          - MORNING
-          - BRIEF
-          - CYCLE
-          - EOD
-      exec_mode:
-        description: "Execution mode"
-        required: true
-        default: "PAPER"
-        type: choice
-        options:
-          - PAPER
-          - SANDBOX
-      test_once:
-        description: "Run 1 cycle now (ignores 12:30/15:30 IST cutoff for testing)"
-        required: true
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
-  schedule:
-    # 03:45 UTC = 09:15 IST (Monday to Friday)
-    - cron: "45 3 * * 1-5"
+import argparse
+import hashlib
+import json
+import logging
+import math
+import os
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
-permissions:
-  contents: read
-  actions: write
+import requests
 
-concurrency:
-  group: royal-trade-intraday-3
-  cancel-in-progress: false
-env:
-  TZ: Asia/Kolkata
-  ROYAL_CAPITAL: ${{ vars.ROYAL_CAPITAL || '100000' }}
-  ROYAL_MAX_DAILY_LOSS_PCT: ${{ vars.ROYAL_MAX_DAILY_LOSS_PCT || '50' }}
-  ROYAL_MAX_TRADES: ${{ vars.ROYAL_MAX_TRADES || '15' }}
-  ROYAL_PROPOSALS_PATH: state/royal_proposals.json
-  ROYAL_STATE_PATH: state/royal_bot_state.json
-  ROYAL_MORNING_CARD_PATH: artifacts/royal_morning_card.png
-  ROYAL_CARD_PATH: artifacts/royal_audit_card.png
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-jobs:
-  session-morning:
-    runs-on: ubuntu-latest
-    timeout-minutes: 210
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+from royal_audit_card import render_audit_card
+from plan_b_structural import check_plan_b_exit
+from rule_a_daily_plan import RULE_A_INDEX_PLAN, get_rule_a_window
+from strategy_router import auto_select_strategy
+from news_bot import (
+    build_filtered_feed,
+    circulate_news_from_royal_bot,
+    get_morning_brief_payload,
+    load_latest_news_for_symbol,
+)
+from upstox_warmup import run_premarket_multitf_warmup
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
+IST = ZoneInfo("Asia/Kolkata")
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+TRAILING_STOP_PCT = float(os.getenv("ROYAL_TRAILING_STOP_PCT", "1.5"))
+LONG_RUN_TRAILING_STOP_PCT = float(os.getenv("ROYAL_LONG_RUN_TRAIL_PCT", "3.5"))
+DAILY_MAX_LOSS = float(os.getenv("ROYAL_DAILY_MAX_LOSS", "0"))
+MAX_EXPOSURE_PCT = float(os.getenv("ROYAL_MAX_EXPOSURE_PCT", "80.0"))
+COOLDOWN_SEC = int(os.getenv("ROYAL_SYMBOL_COOLDOWN_SEC", "900"))
+MAX_PROPOSAL_AGE_SEC = int(os.getenv("ROYAL_MAX_PROPOSAL_AGE_SEC", "300"))
+FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
 
-      - name: Ensure state and artifact directories exist
-        run: |
-          mkdir -p state artifacts
+UPSTOX_OPTION_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
+UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
+UPSTOX_SANDBOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
 
-      - name: Download latest state artifact (if present)
-        uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: royal-trade-state
-          path: .
+NSE_HOLIDAYS_2026 = {
+    "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28",
+    "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
+    "2026-11-10", "2026-11-24", "2026-12-25",
+}
 
-      - name: Run Morning Brief + Morning Loop (until 12:30 IST)
-        env:
-          ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
-          TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
-          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once == 'true' && 'true' || 'false' }}
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: |
-          set -e
-          TEST_ONCE_NORM=$(printf '%s' "$TEST_ONCE" | tr '[:upper:]' '[:lower:]')
-          python news_bot.py || echo "WARN: news_bot.py failed (non-fatal)"
+INDEX_CONFIG: Dict[str, Dict[str, Any]] = {
+    "NIFTY": {"lot": int(os.getenv("ROYAL_LOT_NIFTY", "65")), "step": 50, "underlier_key": "NSE_INDEX|Nifty 50", "target_delta": 0.55, "max_theta": -35.0},
+    "BANKNIFTY": {"lot": int(os.getenv("ROYAL_LOT_BANKNIFTY", "30")), "step": 100, "underlier_key": "NSE_INDEX|Nifty Bank", "target_delta": 0.55, "max_theta": -65.0},
+    "MIDCPNIFTY": {"lot": int(os.getenv("ROYAL_LOT_MIDCPNIFTY", "120")), "step": 25, "underlier_key": "NSE_INDEX|NIFTY MID SELECT", "target_delta": 0.52, "max_theta": -25.0},
+    "SENSEX": {"lot": int(os.getenv("ROYAL_LOT_SENSEX", "20")), "step": 100, "underlier_key": "BSE_INDEX|SENSEX", "target_delta": 0.55, "max_theta": -80.0},
+}
 
-          STAGE="${{ github.event.inputs.mode || 'MORNING' }}"
-          if [ "$STAGE" = "MORNING" ] || [ "$STAGE" = "BRIEF" ]; then
-            ROYAL_STAGE=BRIEF python bot.py --stage BRIEF --exec-mode "$ROYAL_EXEC_MODE" || true
-          fi
+MONEYNESS_DELTA_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "ITM": (0.60, 0.85),
+    "SLIGHT_ITM": (0.52, 0.65),
+    "ATM": (0.45, 0.55),
+    "SLIGHT_ATM": (0.40, 0.60),
+    "SLIGHT_OTM": (0.30, 0.45),
+    "OTM": (0.18, 0.35),
+}
 
-          if [ "$STAGE" = "EOD" ]; then
-            exit 0
-          fi
+logging.basicConfig(level=logging.INFO, format="%(asctime)s IST %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+logger = logging.getLogger("ROYAL_BOT_REDDY")
 
-          while true; do
-            NOW_HM=$(date +%H%M)
-            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1230" ]; then
-              echo "Reached 12:30 IST cutoff; ending morning loop."
-              break
-            fi
 
-            echo "=== Morning Cycle @ $(date '+%Y-%m-%d %H:%M:%S IST') ==="
-            for prod in \
-              nifty_producer.py \
-              banknifty_producer.py \
-              midcpnifty_producer.py \
-              sensex_producer.py
-            do
-              if [ -f "$prod" ]; then
-                python "$prod" --out "$ROYAL_PROPOSALS_PATH" || echo "WARN: $prod exited non-zero"
-              else
-                echo "WARN: missing producer $prod"
-              fi
-            done
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--exec-mode", dest="exec_mode", default=None)
+    args, _ = parser.parse_known_args(argv)
+    return args
 
-            ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
-            if [ "$TEST_ONCE_NORM" = "true" ]; then
-              echo "TEST_ONCE enabled; exiting morning loop after 1 cycle."
-              break
-            fi
-            sleep 60
-          done
+def _empty_charges_summary() -> Dict[str, float]:
+    return {
+        "brokerage": 0.0,
+        "stt": 0.0,
+        "exchange_txn": 0.0,
+        "stamp_duty": 0.0,
+        "sebi_ipft": 0.0,
+        "gst": 0.0,
+        "total": 0.0,
+    }
 
-      - name: Upload morning artifacts & state
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: royal-trade-state
-          path: |
-            state/royal_proposals.json
-            state/royal_bot_state.json
-            artifacts/*.png
-          if-no-files-found: ignore
-          retention-days: 7
 
-  session-afternoon:
-    needs: session-morning
-    if: always() && (needs.session-morning.result == 'success' || needs.session-morning.result == 'cancelled') && github.event.inputs.mode != 'EOD'
-    runs-on: ubuntu-latest
-    timeout-minutes: 210
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+def _calc_trade_charges(symbol: str, side: str, turnover: float) -> Dict[str, float]:
+    sym = str(symbol or "").upper()
+    leg = str(side or "").upper()
+    amt = max(float(turnover or 0.0), 0.0)
+    brokerage = FEE_PER_ORDER
+    txn_rate = 0.000325 if sym == "SENSEX" else 0.0003553
+    exchange_txn = amt * txn_rate
+    sebi = amt * 0.000001
+    ipft = (amt / 10000000.0) * 0.01
+    sebi_ipft = sebi + ipft
+    stt = amt * 0.0015 if leg == "SELL" else 0.0
+    stamp_duty = amt * 0.00003 if leg == "BUY" else 0.0
+    gst = 0.18 * (brokerage + exchange_txn + sebi_ipft)
+    total = brokerage + stt + exchange_txn + stamp_duty + sebi_ipft + gst
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "stamp_duty": round(stamp_duty, 2),
+        "sebi_ipft": round(sebi_ipft, 2),
+        "gst": round(gst, 2),
+        "total": round(total, 2),
+    }
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+def _accumulate_charges(summary: Dict[str, float], leg_charges: Dict[str, float]) -> None:
+    for key in ("brokerage", "stt", "exchange_txn", "stamp_duty", "sebi_ipft", "gst", "total"):
+        summary[key] = round(float(summary.get(key) or 0.0) + float(leg_charges.get(key) or 0.0), 2)
 
-      - name: Ensure state and artifact directories exist
-        run: |
-          mkdir -p state artifacts
 
-      - name: Restore state from morning session
-        uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: royal-trade-state
-          path: .
+def _parse_bool(val: Optional[str], default: bool = True) -> bool:
+    if val is None or not str(val).strip():
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
 
-      - name: Run Afternoon Loop (until 15:30 IST)
-        env:
-          ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
-          TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
-          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once == 'true' && 'true' || 'false' }}
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: |
-          set -e
-          TEST_ONCE_NORM=$(printf '%s' "$TEST_ONCE" | tr '[:upper:]' '[:lower:]')
-          while true; do
-            NOW_HM=$(date +%H%M)
-            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1530" ]; then
-              echo "Reached 15:30 IST cutoff; ending afternoon loop."
-              break
-            fi
 
-            echo "=== Afternoon Cycle @ $(date '+%Y-%m-%d %H:%M:%S IST') ==="
-            for prod in \
-              nifty_producer.py \
-              banknifty_producer.py \
-              midcpnifty_producer.py \
-              sensex_producer.py
-            do
-              if [ -f "$prod" ]; then
-                python "$prod" --out "$ROYAL_PROPOSALS_PATH" || echo "WARN: $prod exited non-zero"
-              else
-                echo "WARN: missing producer $prod"
-              fi
-            done
+def _is_nse_trading_day(now_ist: datetime) -> Tuple[bool, str]:
+    if now_ist.weekday() >= 5:
+        return False, "WEEKEND"
+    iso = now_ist.strftime("%Y-%m-%d")
+    holidays = set(NSE_HOLIDAYS_2026)
+    extra = (os.getenv("NSE_EXTRA_HOLIDAYS") or "").strip()
+    if extra:
+        holidays.update(d.strip() for d in extra.split(",") if d.strip())
+    if iso in holidays:
+        return False, f"NSE_HOLIDAY_{iso}"
+    return True, "OPEN"
 
-            ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
-            if [ "$TEST_ONCE_NORM" = "true" ]; then
-              echo "TEST_ONCE enabled; exiting afternoon loop after 1 cycle."
-              break
-            fi
-            sleep 60
-          done
+def resolve_ltp(payload: Dict[str, Any]) -> float:
+    snap = payload.get("ohlc_snapshot") if isinstance(payload.get("ohlc_snapshot"), dict) else {}
+    for candidate in (
+        snap.get("ltp"),
+        payload.get("ltp"),
+        snap.get("close"),
+        payload.get("close"),
+        payload.get("spot"),
+    ):
+        try:
+            val = float(candidate)
+            if val > 0.0:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return 0.0
 
-      - name: Upload afternoon artifacts & state
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: royal-trade-state
-          path: |
-            state/royal_proposals.json
-            state/royal_bot_state.json
-            artifacts/*.png
-          if-no-files-found: ignore
-          retention-days: 7
 
-  session-eod:
-    needs: [session-morning, session-afternoon]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) -> Dict[str, Any]:
+    item = dict(payload)
+    snap = item.get("ohlc_snapshot")
+    if not isinstance(snap, dict):
+        snap = {}
+    ltp = resolve_ltp(item)
+    if ltp > 0.0:
+        item["ltp"] = ltp
+        if not snap.get("ltp"):
+            snap["ltp"] = ltp
+    item["ohlc_snapshot"] = snap
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
+    snap_vol = snap.get("volume")
+    if snap_vol in (None, 0, 0.0):
+        item["volume_source"] = "INDEX_NA"
+        if item.get("volume_ratio") in (None, 0, 0.0):
+            item["volume_ratio"] = 1.0
+    else:
+        item["volume_source"] = "UPSTOX_V3"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+    item.setdefault("fii_consecutive_dump_days", fii_dump_days)
+    return item
 
-      - name: Ensure state and artifact directories exist
-        run: |
-          mkdir -p state artifacts
 
-      - name: Restore latest state
-        uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: royal-trade-state
-          path: .
+def compute_eod_exit_metrics(position: Dict[str, Any], contract_ltp: Optional[float], fee_total: float) -> Dict[str, Any]:
+    entry_price = float(position["entry_ltp"])
+    qty = int(position["qty"])
+    side = str(position.get("side") or "BUY").upper()
+    exit_price = float(contract_ltp) if (contract_ltp is not None and float(contract_ltp) > 0.0) else entry_price
+    gross_pnl = (exit_price - entry_price) * qty if side in ("BUY", "CE", "PE") else (entry_price - exit_price) * qty
+    net_pnl = gross_pnl - float(fee_total)
+    return {
+        "exit_price": round(exit_price, 2),
+        "gross_pnl": round(gross_pnl, 2),
+        "net_pnl": round(net_pnl, 2),
+        "exit_price_source": "CONTRACT_LTP" if (contract_ltp and float(contract_ltp) > 0.0) else "ENTRY_FALLBACK",
+    }
 
-      - name: Run EOD Summary & Audit Card
-        env:
-          ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: |
-          ROYAL_STAGE=EOD python bot.py --stage EOD --exec-mode "$ROYAL_EXEC_MODE"
-          ls -lh artifacts/ || true
 
-      - name: Upload final EOD artifacts
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: royal-trade-eod
-          path: |
-            state/royal_proposals.json
-            state/royal_bot_state.json
-            artifacts/*.png
-          if-no-files-found: ignore
-          retention-days: 14
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _bs_greeks(spot: float, strike: float, t_years: float, iv: float, side: str) -> Tuple[float, float]:
+    t = max(t_years, 1.0 / 365.0)
+    vol = max(iv, 0.12)
+    r = 0.065
+    d1 = (math.log(max(spot, 1e-6) / max(strike, 1e-6)) + (r + 0.5 * vol * vol) * t) / (vol * math.sqrt(t))
+    d2 = d1 - vol * math.sqrt(t)
+    pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+    if side == "PE":
+        return round(_norm_cdf(d1) - 1.0, 2), round((-(spot * pdf * vol) / (2.0 * math.sqrt(t)) + r * strike * math.exp(-r * t) * _norm_cdf(-d2)) / 365.0, 2)
+    return round(_norm_cdf(d1), 2), round((-(spot * pdf * vol) / (2.0 * math.sqrt(t)) - r * strike * math.exp(-r * t) * _norm_cdf(d2)) / 365.0, 2)
+
+
+def _next_expiry_str(symbol: str, today: date) -> Tuple[str, int]:
+    offset = ((3 if symbol == "SENSEX" else 1) - today.weekday()) % 7
+    exp_date = date.fromordinal(today.toordinal() + offset)
+    return exp_date.strftime("%d%b%y").upper(), max((exp_date - today).days, 0)
+
+
+def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
+    cfg = INDEX_CONFIG.get(symbol)
+    if not token or not cfg:
+        return []
+    try:
+        resp = requests.get(
+            UPSTOX_OPTION_CONTRACTS_URL,
+            params={"instrument_key": cfg["underlier_key"]},
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            logger.warning("Option contracts HTTP %s for %s", resp.status_code, symbol)
+            return []
+        data = (resp.json() or {}).get("data") or []
+        return data if isinstance(data, list) else []
+    except Exception as exc:
+        logger.warning("Option contracts error for %s: %s", symbol, exc)
+        return []
+
+
+def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) -> Optional[float]:
+    if not token or not instrument_key:
+        return None
+    try:
+        resp = requests.get(
+            UPSTOX_V3_OHLC_URL,
+            params={"instrument_key": instrument_key, "interval": "1d"},
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        data = (resp.json() or {}).get("data") or {}
+        entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
+        if not isinstance(entry, dict):
+            return None
+        live_ohlc = entry.get("live_ohlc") or entry.get("ohlc") or {}
+        val = float(entry.get("last_price") or live_ohlc.get("close") or 0.0)
+        return val if val > 0.0 else None
+    except Exception:
+        return None
+
+
+def _place_sandbox_order_v3(
+    instrument_key: str,
+    qty: int,
+    transaction_type: str,
+    sandbox_token: str,
+    tag: str = "ROYAL_BOT",
+) -> Optional[str]:
+    if not sandbox_token or not instrument_key or qty <= 0:
+        return None
+    payload = {
+        "quantity": int(qty),
+        "product": "I",
+        "validity": "DAY",
+        "price": 0,
+        "tag": tag[:20],
+        "instrument_token": instrument_key,
+        "order_type": "MARKET",
+        "transaction_type": transaction_type.upper(),
+        "disclosed_quantity": 0,
+        "trigger_price": 0,
+        "is_amo": False,
+        "slice": False,
+    }
+    try:
+        resp = requests.post(
+            UPSTOX_SANDBOX_ORDER_V3_URL,
+            json=payload,
+            headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {sandbox_token}"},
+            timeout=10,
+        )
+        if resp.status_code in (200, 201):
+            body = resp.json() or {}
+            oid = (body.get("data") or {}).get("order_id")
+            return str(oid) if oid else None
+        logger.warning("Sandbox order V3 HTTP %s: %s", resp.status_code, resp.text[:200])
+        return None
+    except Exception as exc:
+        logger.warning("Sandbox order V3 failed: %s", exc)
+        return None
+
+
+def _paper_fallback_premium(symbol
