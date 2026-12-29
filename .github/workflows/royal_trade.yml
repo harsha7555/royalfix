@@ -38,9 +38,8 @@ permissions:
   actions: write
 
 concurrency:
-  group: royal-trade-intraday
+  group: royal-trade-intraday-2
   cancel-in-progress: false
-
 env:
   TZ: Asia/Kolkata
   ROYAL_CAPITAL: ${{ vars.ROYAL_CAPITAL || '100000' }}
