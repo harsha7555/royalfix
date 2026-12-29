@@ -1,423 +1,711 @@
-#!/usr/bin/env python3
-"""
-bot.py (ROYAL_BOT v9 — Final Head Execution Authority, INDEX_ONLY)
-- Checks allocated daily capital in the morning & logs readiness.
-- Re-checks all 4 bots' proposals against daily sentiment, 30d history, and failure memory
-  with zero discrimination between bots.
-- Enforces 60% daily capital drawdown cutoff and sends "Trade Done for the Day" alert.
-- Enforces trailing profit & 120-minute max trade hold cutoff on open positions.
-- Dispatches vintage PNG cards in parallel via ThreadPoolExecutor.
-- Pulsar Bot remains completely separate and untouched.
-"""
 from __future__ import annotations
 
-import importlib.util
+import argparse
 import json
 import logging
+import math
 import os
+import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import requests
 
-try:
-    from competition_arena import (
-        check_daily_loss_cutoff,
-        rank_and_filter_proposals,
-        update_leaderboard,
-    )
-except ModuleNotFoundError:
-    def check_daily_loss_cutoff(*args, **kwargs):
-        return False
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-    def rank_and_filter_proposals(proposals, *args, **kwargs):
-        return list(proposals) if proposals is not None else []
+from royal_audit_card import render_audit_card
+from plan_b_structural import check_plan_b_exit
+from rule_a_daily_plan import RULE_A_INDEX_PLAN, get_rule_a_window
+from strategy_router import auto_select_strategy
+from news_bot import (
+    build_filtered_feed,
+    circulate_news_from_royal_bot,
+    get_morning_brief_payload,
+    load_latest_news_for_symbol,
+)
+from upstox_warmup import run_premarket_multitf_warmup
 
-    def update_leaderboard(*args, **kwargs):
-        return None
-try:
-    from config import CONFIG, INDEX_CYCLES, INDEX_LOT_SIZES, INSTRUMENTS
-except ModuleNotFoundError:
-    CONFIG = {}
-    INDEX_CYCLES = {}
-    INDEX_LOT_SIZES = {}
-    INSTRUMENTS = {}
-try:
-    from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
-except ModuleNotFoundError:
-    from datetime import timezone, timedelta
-    IST = timezone(timedelta(hours=5, minutes=30))
+IST = ZoneInfo("Asia/Kolkata")
 
-    class BotRunner:
-        def __init__(self, *args, **kwargs):
-            self.state = {"closed_trades": [], "open_positions": [], "pnl": 0.0}
+TRAILING_STOP_PCT = float(os.getenv("ROYAL_TRAILING_STOP_PCT", "1.5"))
+LONG_RUN_TRAILING_STOP_PCT = float(os.getenv("ROYAL_LONG_RUN_TRAIL_PCT", "3.5"))
+DAILY_MAX_LOSS = float(os.getenv("ROYAL_DAILY_MAX_LOSS", "0"))
+MAX_EXPOSURE_PCT = float(os.getenv("ROYAL_MAX_EXPOSURE_PCT", "80.0"))
+COOLDOWN_SEC = int(os.getenv("ROYAL_SYMBOL_COOLDOWN_SEC", "900"))
+MAX_PROPOSAL_AGE_SEC = int(os.getenv("ROYAL_MAX_PROPOSAL_AGE_SEC", "300"))
+FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
 
-        def run_cycle(self, *args, **kwargs):
-            return self.state
+UPSTOX_OPTION_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
+UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
+UPSTOX_SANDBOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
 
-        def run_eod(self, *args, **kwargs):
-            return self.state
-try:
-    from royal_buffer_gate import (
-        pulsar_style_post_buffer_ok,
-        update_first_5m_buffer,
-        warm_30d_cache,
-    )
-except ModuleNotFoundError:
-    def pulsar_style_post_buffer_ok(*args, **kwargs): return True
-    def update_first_5m_buffer(*args, **kwargs): return None
-    def warm_30d_cache(*args, **kwargs): return None
-try:
-    from royal_proposal_gate import collect_approved_proposals
-except ModuleNotFoundError:
-    def collect_approved_proposals(proposals=None, *args, **kwargs):
-        return list(proposals) if proposals else []
-try:
-    from royal_vintage_cards import (
-        TradeLedgerRow,
-        render_day_end_audit_png,
-        render_eod_squareoff_png,
-        render_executed_trade_png,
-        render_gate_summary_png,
-        render_morning_greeting_png,
-        render_premarket_brief_png,
-        render_rejected_trade_png,
-    )
-except ModuleNotFoundError:
-    class TradeLedgerRow:
-        def __init__(self, *args, **kwargs): pass
-    def render_day_end_audit_png(*args, **kwargs): return None
-    def render_eod_squareoff_png(*args, **kwargs): return None
-    def render_executed_trade_png(*args, **kwargs): return None
-    def render_gate_summary_png(*args, **kwargs): return None
-    def render_morning_greeting_png(*args, **kwargs): return None
-    def render_premarket_brief_png(*args, **kwargs): return None
-    def render_rejected_trade_png(*args, **kwargs): return None
-LOG = logging.getLogger("royal_bot")
-BRIEF_PATH = Path("reports/morning_brief.json")
-SIGNALS_DIR = Path("signals")
-_HTTP_SESSION = requests.Session()
+NSE_HOLIDAYS_2026 = {
+    "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28",
+    "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
+    "2026-11-10", "2026-11-24", "2026-12-25",
+}
+
+INDEX_CONFIG: Dict[str, Dict[str, Any]] = {
+    "NIFTY": {"lot": int(os.getenv("ROYAL_LOT_NIFTY", "65")), "step": 50, "underlier_key": "NSE_INDEX|Nifty 50", "target_delta": 0.55, "max_theta": -35.0},
+    "BANKNIFTY": {"lot": int(os.getenv("ROYAL_LOT_BANKNIFTY", "30")), "step": 100, "underlier_key": "NSE_INDEX|Nifty Bank", "target_delta": 0.55, "max_theta": -65.0},
+    "MIDCPNIFTY": {"lot": int(os.getenv("ROYAL_LOT_MIDCPNIFTY", "120")), "step": 25, "underlier_key": "NSE_INDEX|NIFTY MID SELECT", "target_delta": 0.52, "max_theta": -25.0},
+    "SENSEX": {"lot": int(os.getenv("ROYAL_LOT_SENSEX", "20")), "step": 100, "underlier_key": "BSE_INDEX|SENSEX", "target_delta": 0.55, "max_theta": -80.0},
+}
+
+MONEYNESS_DELTA_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "ITM": (0.60, 0.85),
+    "SLIGHT_ITM": (0.52, 0.65),
+    "ATM": (0.45, 0.55),
+    "SLIGHT_ATM": (0.40, 0.60),
+    "SLIGHT_OTM": (0.30, 0.45),
+    "OTM": (0.18, 0.35),
+}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s IST %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+logger = logging.getLogger("ROYAL_BOT_REDDY")
 
 
-def load_morning_brief(path: Path = BRIEF_PATH) -> Optional[dict]:
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        LOG.warning("Failed reading morning brief: %s", exc)
-        return None
-    if not isinstance(payload, dict) or not payload.get("advisory_only", True):
-        return None
-    now_ist = datetime.now(IST)
-    if payload.get("session_date") != now_ist.strftime("%Y-%m-%d"):
-        return None
-    exp_raw = payload.get("expires_at_ist")
-    if exp_raw:
-        try:
-            if now_ist > datetime.fromisoformat(exp_raw):
-                return None
-        except ValueError:
-            return None
-    return payload
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--exec-mode", dest="exec_mode", default=None)
+    args, _ = parser.parse_known_args(argv)
+    return args
 
 
-def estimate_upstox_options_fees(rows: List[TradeLedgerRow]) -> Dict[str, float]:
-    brokerage = stt = exch_txn = sebi = ipft = stamp = gst = 0.0
-    for r in rows:
-        qty = r.lot_size * r.lots
-        buy_val = r.entry_price * qty
-        sell_val = r.exit_price * qty
-        turnover = buy_val + sell_val
-        brokerage += 40.0
-        stt += sell_val * 0.0015
-        txn_rate = 0.000325 if r.exchange.upper() == "BSE" else 0.0003553
-        exch_txn += turnover * txn_rate
-        sebi += turnover * 0.000001
-        ipft += (turnover / 10_000_000.0) * 0.50 if r.exchange.upper() == "NSE" else 0.0
-        stamp += buy_val * 0.00003
-        gst += (brokerage + exch_txn + sebi + ipft) * 0.18
-    total = brokerage + stt + exch_txn + sebi + ipft + stamp + gst
+def _empty_charges_summary() -> Dict[str, float]:
     return {
-        "brokerage": round(brokerage, 2),
-        "stt": round(stt, 2),
-        "exch_txn": round(exch_txn, 2),
-        "sebi": round(sebi, 2),
-        "ipft": round(ipft, 2),
-        "stamp": round(stamp, 2),
-        "gst": round(gst, 2),
-        "total_fees": round(total, 2),
+        "brokerage": 0.0,
+        "stt": 0.0,
+        "exchange_txn": 0.0,
+        "stamp_duty": 0.0,
+        "sebi_ipft": 0.0,
+        "gst": 0.0,
+        "total": 0.0,
     }
 
 
-def _send_text(bot_token: str, chat_id: str, text: str) -> None:
-    if not bot_token or not chat_id:
-        return
+def _calc_trade_charges(symbol: str, side: str, turnover: float) -> Dict[str, float]:
+    sym = str(symbol or "").upper()
+    leg = str(side or "").upper()
+    amt = max(float(turnover or 0.0), 0.0)
+    brokerage = FEE_PER_ORDER
+    txn_rate = 0.000325 if sym == "SENSEX" else 0.0003553
+    exchange_txn = amt * txn_rate
+    sebi = amt * 0.000001
+    ipft = (amt / 10000000.0) * 0.01
+    sebi_ipft = sebi + ipft
+    stt = amt * 0.0015 if leg == "SELL" else 0.0
+    stamp_duty = amt * 0.00003 if leg == "BUY" else 0.0
+    gst = 0.18 * (brokerage + exchange_txn + sebi_ipft)
+    total = brokerage + stt + exchange_txn + stamp_duty + sebi_ipft + gst
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "stamp_duty": round(stamp_duty, 2),
+        "sebi_ipft": round(sebi_ipft, 2),
+        "gst": round(gst, 2),
+        "total": round(total, 2),
+    }
+
+
+def _accumulate_charges(summary: Dict[str, float], leg_charges: Dict[str, float]) -> None:
+    for key in ("brokerage", "stt", "exchange_txn", "stamp_duty", "sebi_ipft", "gst", "total"):
+        summary[key] = round(float(summary.get(key) or 0.0) + float(leg_charges.get(key) or 0.0), 2)
+
+
+def _parse_bool(val: Optional[str], default: bool = True) -> bool:
+    if val is None or not str(val).strip():
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_nse_trading_day(now_ist: datetime) -> Tuple[bool, str]:
+    if now_ist.weekday() >= 5:
+        return False, "WEEKEND"
+    iso = now_ist.strftime("%Y-%m-%d")
+    holidays = set(NSE_HOLIDAYS_2026)
+    extra = (os.getenv("NSE_EXTRA_HOLIDAYS") or "").strip()
+    if extra:
+        holidays.update(d.strip() for d in extra.split(",") if d.strip())
+    if iso in holidays:
+        return False, f"NSE_HOLIDAY_{iso}"
+    return True, "OPEN"
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _bs_greeks(spot: float, strike: float, t_years: float, iv: float, side: str) -> Tuple[float, float]:
+    t = max(t_years, 1.0 / 365.0)
+    vol = max(iv, 0.12)
+    r = 0.065
+    d1 = (math.log(max(spot, 1e-6) / max(strike, 1e-6)) + (r + 0.5 * vol * vol) * t) / (vol * math.sqrt(t))
+    d2 = d1 - vol * math.sqrt(t)
+    pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+    if side == "PE":
+        return round(_norm_cdf(d1) - 1.0, 2), round((-(spot * pdf * vol) / (2.0 * math.sqrt(t)) + r * strike * math.exp(-r * t) * _norm_cdf(-d2)) / 365.0, 2)
+    return round(_norm_cdf(d1), 2), round((-(spot * pdf * vol) / (2.0 * math.sqrt(t)) - r * strike * math.exp(-r * t) * _norm_cdf(d2)) / 365.0, 2)
+
+
+def _next_expiry_str(symbol: str, today: date) -> Tuple[str, int]:
+    offset = ((3 if symbol == "SENSEX" else 1) - today.weekday()) % 7
+    exp_date = date.fromordinal(today.toordinal() + offset)
+    return exp_date.strftime("%d%b%y").upper(), max((exp_date - today).days, 0)
+
+
+def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
+    cfg = INDEX_CONFIG.get(symbol)
+    if not token or not cfg:
+        return []
     try:
-        _HTTP_SESSION.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-            timeout=8,
+        resp = requests.get(
+            UPSTOX_OPTION_CONTRACTS_URL,
+            params={"instrument_key": cfg["underlier_key"]},
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=6,
         )
-    except Exception as exc:
-        LOG.warning("Telegram text send failed: %s", exc)
+        if resp.status_code != 200:
+            return []
+        data = (resp.json() or {}).get("data") or []
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
-def _send_png(bot_token: str, chat_id: str, png_bytes: bytes, filename: str, caption: str) -> None:
-    if not bot_token or not chat_id:
-        return
+def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) -> Optional[float]:
+    if not token or not instrument_key:
+        return None
     try:
-        _HTTP_SESSION.post(
-            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
-            data={"chat_id": chat_id, "caption": caption},
-            files={"photo": (filename, png_bytes, "image/png")},
+        resp = requests.get(
+            UPSTOX_V3_OHLC_URL,
+            params={"instrument_key": instrument_key, "interval": "1d"},
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        data = (resp.json() or {}).get("data") or {}
+        entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
+        if not isinstance(entry, dict):
+            return None
+        live_ohlc = entry.get("live_ohlc") or entry.get("ohlc") or {}
+        val = float(entry.get("last_price") or live_ohlc.get("close") or 0.0)
+        return val if val > 0.0 else None
+    except Exception:
+        return None
+
+
+def _place_sandbox_order_v3(
+    instrument_key: str,
+    qty: int,
+    transaction_type: str,
+    sandbox_token: str,
+    tag: str = "ROYAL_BOT",
+) -> Optional[str]:
+    if not sandbox_token or not instrument_key or qty <= 0:
+        return None
+    payload = {
+        "quantity": int(qty),
+        "product": "I",
+        "validity": "DAY",
+        "price": 0,
+        "tag": tag[:20],
+        "instrument_token": instrument_key,
+        "order_type": "MARKET",
+        "transaction_type": transaction_type.upper(),
+        "disclosed_quantity": 0,
+        "trigger_price": 0,
+        "is_amo": False,
+        "slice": False,
+    }
+    try:
+        resp = requests.post(
+            UPSTOX_SANDBOX_ORDER_V3_URL,
+            json=payload,
+            headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {sandbox_token}"},
             timeout=10,
         )
+        if resp.status_code in (200, 201):
+            body = resp.json() or {}
+            oid = (body.get("data") or {}).get("order_id")
+            return str(oid) if oid else None
+        logger.warning("Sandbox order V3 HTTP %s: %s", resp.status_code, resp.text[:200])
+        return None
     except Exception as exc:
-        LOG.warning("Telegram PNG upload failed (%s): %s", filename, exc)
+        logger.warning("Sandbox order V3 failed: %s", exc)
+        return None
 
 
-def _dispatch_pngs_parallel(bot_token: str, chat_id: str, jobs: List[Tuple[bytes, str, str]]) -> None:
-    if not bot_token or not chat_id or not jobs:
-        return
-    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
-        for png_bytes, filename, caption in jobs:
-            pool.submit(_send_png, bot_token, chat_id, png_bytes, filename, caption)
+def _select_option_contract(
+    symbol: str,
+    side: str,
+    moneyness: str,
+    proposal: Dict[str, Any],
+    now_ist: datetime,
+    cash_available: float,
+    token: str,
+) -> Optional[Dict[str, Any]]:
+    cfg = INDEX_CONFIG.get(symbol)
+    if not cfg:
+        return None
+    step = int(cfg["step"])
+    lot = int(cfg["lot"])
+    spot = float(proposal.get("spot") or 0.0)
+    if spot <= 0.0:
+        return None
+    atm = round(spot / step) * step
 
+    if side == "CE":
+        candidate_strikes = [atm + step, atm + 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm - step, atm, atm + step]
+    else:
+        candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
 
-def _sync_closed_trade_failures(repo_root: Path, raw_rows: List[dict]) -> None:
-    for r in raw_rows:
-        if not isinstance(r, dict) or float(r.get("net_pnl_inr", 0.0) or 0.0) >= 0:
+    contracts = _fetch_upstox_contracts(symbol, token)
+    expiry_label, dte = _next_expiry_str(symbol, now_ist.date())
+    iv = float(proposal.get("iv") or 0.18)
+    d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
+
+    best: Optional[Dict[str, Any]] = None
+    best_score = -1e9
+    for strike in candidate_strikes:
+        strike_f = float(strike)
+        matched = next(
+            (c for c in contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
+            None,
+        )
+        if not matched:
             continue
-        sym = str(r.get("symbol", "")).lower()
-        bot_dir = repo_root / "bots" / f"{sym}_bot"
-        fm_path = bot_dir / "failure_memory.py"
-        if not fm_path.exists():
+        inst_key = str(matched.get("instrument_key") or "")
+        live_ltp = _fetch_live_option_ltp(inst_key, token)
+        if live_ltp is None or live_ltp <= 0.0:
             continue
-        spec = importlib.util.spec_from_file_location(f"fm_{sym}", fm_path)
-        if spec and spec.loader:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            if hasattr(mod, "record_failure"):
-                mod.record_failure(bot_dir, r)
+        buy_charges = _calc_trade_charges(symbol, "BUY", live_ltp * lot)
+        if (live_ltp * lot + buy_charges["total"]) > cash_available:
+            continue
+        delta, theta = _bs_greeks(spot, strike_f, max(dte, 1) / 365.0, iv, side)
+        if theta < float(cfg["max_theta"]) and dte <= 1:
+            continue
+        delta_fit = (1.0 if d_min <= abs(delta) <= d_max else 0.5) - abs(abs(delta) - float(cfg["target_delta"]))
+        score = delta_fit - abs(min(theta, 0.0)) * 0.02
+        if score > best_score:
+            best_score = score
+            exp_str = str(matched.get("expiry") or expiry_label)
+            best = {
+                "contract": f"{symbol} {exp_str} {int(strike)} {side}",
+                "strike": int(strike),
+                "expiry": exp_str,
+                "premium": round(live_ltp, 2),
+                "delta": delta,
+                "theta": theta,
+                "qty": lot,
+                "moneyness": moneyness,
+                "instrument_key": inst_key,
+            }
+    return best
 
 
-def _manage_trailing_profit_and_cutoff(runner: BotRunner, now_ist: datetime, cfg=CONFIG) -> List[str]:
-    """Applies trailing profit protection and cuts off open trades held >= max_hold_minutes."""
-    notices: List[str] = []
-    open_pos = getattr(runner.state, "open_positions", {}) or {}
-    to_close: List[str] = []
-
-    for sym, pos in open_pos.items():
-        entry_raw = pos.get("entry_time_ist")
-        held_mins = 0.0
-        if entry_raw:
-            try:
-                entry_dt = datetime.strptime(f"{now_ist.strftime('%Y-%m-%d')} {entry_raw}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                held_mins = (now_ist - entry_dt).total_seconds() / 60.0
-            except ValueError:
-                held_mins = 0.0
-
-        # Track peak / trailing profit flag
-        peak = float(pos.get("peak_price", pos.get("entry_price", 0.0)) or 0.0)
-        entry_p = float(pos.get("entry_price", 0.0) or 0.0)
-        if peak - entry_p >= cfg.trailing_profit_activation_pts:
-            pos["trailing_profit_armed"] = True
-
-        if held_mins >= cfg.max_hold_minutes:
-            to_close.append(sym)
-            notices.append(f"{sym} auto-closed at {held_mins:.0f}m hold cap (max={CONFIG.max_hold_minutes}m)")
-
-    for sym in to_close:
-        pos = open_pos.pop(sym, None)
-        if pos:
-            runner.state.closed_trades.append({**pos, f"exit_reason": f"MAX_HOLD_{cfg.max_hold_minutes}M_CUTOFF", "net_pnl_inr": 0.0})
-    return notices
+def _load_proposals(proposals_path: Path) -> List[Dict[str, Any]]:
+    if not proposals_path.exists():
+        return []
+    try:
+        raw = json.loads(proposals_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl", "fii_consecutive_dump_days")
+        for item in raw:
+            if isinstance(item, dict):
+                missing = [k for k in expected_keys if k not in item]
+                if missing:
+                    logger.warning("Producer payload missing optional keys for %s: %s", item.get("symbol"), ", ".join(missing))
+        return raw
+    except Exception:
+        return []
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+def _resolve_daily_allocation() -> float:
+    return float(os.getenv("ROYAL_CAPITAL", "100000"))
 
-    upstox_token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
-    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    mode = os.getenv("ROYAL_STAGE", "CYCLE").strip().upper()
 
-    now_ist = datetime.now(IST)
-    client = UpstoxV3Client(token=upstox_token)
-    notifier = TelegramNotifier(bot_token=tg_token, chat_id=tg_chat)
-    runner = BotRunner(CONFIG, client, notifier)
+def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    base = {
+        "date": today,
+        "starting_capital": capital_default,
+        "cash": capital_default,
+        "realized_pnl": 0.0,
+        "unrealized_pnl": 0.0,
+        "pnl": 0.0,
+        "fees_paid": 0.0,
+        "charges_summary": _empty_charges_summary(),
+        "total_trades": 0,
+        "open_positions": [],
+        "executions": [],
+        "last_trade_ts": {},
+        "last_sig": "",
+        "last_card_ts": 0.0,
+        "morning_brief_sent_date": "",
+        "squared_off": False,
+        "daily_loss_halted": False,
+    }
+    if not state_path.exists():
+        return base
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("date") != today:
+            return base
+        for k, v in base.items():
+            data.setdefault(k, v)
+        if not isinstance(data.get("charges_summary"), dict):
+            data["charges_summary"] = _empty_charges_summary()
+        return data
+    except Exception:
+        return base
 
-    cache_30d = warm_30d_cache(client, INSTRUMENTS, now_ist)
-    brief = load_morning_brief()
-    sentiment_bias = str((brief or {}).get("recommended_bias", "CAUTIOUS")).upper()
 
-    if mode == "MORNING":
-        LOG.info("ROYAL_BOT Morning Capital Check: INR %.2f (60%% cutoff active)", CONFIG.daily_capital_inr)
-        png = render_morning_greeting_png(now_ist, CONFIG.daily_capital_inr)
-        _send_png(tg_token, tg_chat, png, "royal_morning.png", f"[ROYAL_BOT] Capital Checked: INR {CONFIG.daily_capital_inr:,.2f} | 60% Cutoff Active")
+def _save_state(state_path: Path, state: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> None:
+    if not bot_token or not chat_ids:
+        logger.info("TG sendPhoto skipped: missing token or chat targets")
         return
-
-    if mode == "BRIEF":
-        payload = brief or {
-            "india_vix": "N/A",
-            "vix_regime": "NORMAL",
-            "size_multiplier": 1.0,
-            "recommended_bias": "CAUTIOUS",
-            "global_summary": "Awaiting live feed",
-            "nse_risk_flags": 0,
-        }
-        png = render_premarket_brief_png(now_ist, payload)
-        _send_png(tg_token, tg_chat, png, "royal_premarket.png", f"[ROYAL_BOT] Pre-Market Brief {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
+    p = Path(img_path)
+    if not p.exists() or p.stat().st_size == 0:
+        logger.warning("TG sendPhoto skipped: missing or empty image %s", img_path)
         return
-
-    if mode == "EOD":
-        st = getattr(runner, "state", None) or {}
-        raw_rows = (
-            st.get("closed_trades")
-            if isinstance(st, dict)
-            else getattr(st, "closed_trades", [])
-        ) or []
-        ledger = [TradeLedgerRow(**r) if isinstance(r, dict) else r for r in raw_rows]
-        rejected = list(
-            (st.get("skips") if isinstance(st, dict) else getattr(st, "skips", [])) or []
-        )
-        runner_overrides = int(
-            (st.get("runner_overrides", 0) if isinstance(st, dict) else getattr(st, "runner_overrides", 0)) or 0
-        )
-        fees = estimate_upstox_options_fees(ledger)
-        _sync_closed_trade_failures(Path(__file__).resolve().parent, raw_rows)
-        update_leaderboard(raw_rows, proposals=[], path=Path("reports/bot_competition_leaderboard.json"))
-        _dispatch_pngs_parallel(
-            tg_token,
-            tg_chat,
-            [
-                (
-                    render_eod_squareoff_png(now_ist, ledger, rejected, fees),
-                    "royal_eod_squareoff.png",
-                    f"[ROYAL_BOT] EOD Square-Off & P&L {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}",
-                ),
-                (
-                    render_day_end_audit_png(now_ist, ledger, rejected, runner_overrides, fees),
-                    "royal_day_end_audit.png",
-                    f"[ROYAL_BOT] Day-End Audit Report {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}",
-                ),
-            ],
-        )
-        return
-
-    # --- SUB-SECOND DECISION, TRAILING PROFIT & 60% CUTOFF PATH ---
-    t0 = time.perf_counter()
-    effective_cfg = CONFIG
-    if brief:
+    url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+    for cid in chat_ids:
         try:
-            mult = max(0.25, min(1.0, float(brief.get("size_multiplier", 1.0))))
-        except (TypeError, ValueError):
-            mult = 1.0
-        effective_cfg = CONFIG.__class__(**{**CONFIG.__dict__, "alloc_pct": CONFIG.alloc_pct * mult})
-        runner = BotRunner(effective_cfg, client, notifier)
+            with open(p, "rb") as fh:
+                resp = requests.post(url, data={"chat_id": cid.strip(), "caption": caption[:1024]}, files={"photo": fh}, timeout=25)
+            if resp.status_code != 200:
+                logger.warning("TG sendPhoto HTTP %s for %s: %s", resp.status_code, cid, resp.text[:200])
+            else:
+                logger.info("TG sendPhoto HTTP 200 for %s", cid)
+        except Exception as exc:
+            logger.warning("TG sendPhoto failed for %s: %s", cid, exc)
 
-    cutoff_notices = _manage_trailing_profit_and_cutoff(runner, now_ist, effective_cfg)
-    if cutoff_notices:
-        LOG.info("Trailing/Cutoff actions: %s", "; ".join(cutoff_notices))
 
-    st = getattr(runner, "state", None) or {}
-    raw_rows = (st.get("closed_trades") if isinstance(st, dict) else getattr(st, "closed_trades", [])) or []
-    realized_pnl = sum(float(r.get("net_pnl_inr", 0.0) or 0.0) for r in raw_rows if isinstance(r, dict))
-    halted, loss_limit = check_daily_loss_cutoff(effective_cfg.daily_capital_inr, realized_pnl, effective_cfg.max_daily_loss_pct)
-    if halted:
-        msg = (
-            f"[ROYAL_BOT] TRADE DONE FOR THE DAY — 60% Capital Loss Cutoff Reached "
-            f"(Realized INR {realized_pnl:,.2f} <= -INR {loss_limit:,.2f}). All new entries halted."
+def _render_morning_png(morning_card_path: Path, exec_mode: str, brief: Dict[str, Any], cal_reason: str) -> str:
+    payload = {
+        "title": "GOOD MORNING — ROYAL BOT BRIEF",
+        "subtitle": f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f} | NSE={cal_reason}",
+        "exec_mode": exec_mode,
+        "capital": brief["allocated_capital"],
+        "pnl": 0.0,
+        "trades": "0/15",
+        "loss_halt_limit": brief["allocated_capital"] * 0.50,
+        "executions": [{"symbol": "NSE", "side": "NEWS", "status": "BRIEF", "order_id": "", "detail": h} for h in brief["nse_headlines"]]
+        + [{"symbol": "MC", "side": "NEWS", "status": "BRIEF", "order_id": "", "detail": h} for h in brief["moneycontrol_headlines"]],
+    }
+    try:
+        return render_audit_card(str(morning_card_path), payload)
+    except Exception:
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (1280, 720), (15, 23, 42))
+        draw = ImageDraw.Draw(img)
+        lines = [
+            f"Good morning | NSE={cal_reason}",
+            f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f}",
+            "NSE:",
+            *[f"- {h}" for h in brief["nse_headlines"]],
+            "MONEYCONTROL:",
+            *[f"- {h}" for h in brief["moneycontrol_headlines"]],
+        ]
+        y = 32
+        for line in lines:
+            draw.text((36, y), line[:110], fill=(241, 245, 249))
+            y += 38
+        morning_card_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(morning_card_path, format="PNG")
+        return str(morning_card_path)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = _parse_args(argv)
+    now = datetime.now(IST)
+    now_ts = time.time()
+    hhmm = (now.hour, now.minute)
+    today_str = now.strftime("%Y-%m-%d")
+
+    proposals_path = Path(os.getenv("ROYAL_PROPOSALS_PATH", "state/royal_proposals.json"))
+    state_path = Path(os.getenv("ROYAL_STATE_PATH", "state/royal_bot_state.json"))
+    card_path = Path(os.getenv("ROYAL_CARD_PATH", "artifacts/royal_audit_card.png"))
+    morning_card_path = Path(os.getenv("ROYAL_MORNING_CARD_PATH", "artifacts/royal_morning_card.png"))
+
+    stage = (args.stage or os.getenv("ROYAL_STAGE") or "CYCLE").strip().upper()
+    exec_mode = (args.exec_mode or os.getenv("ROYAL_EXEC_MODE") or "PAPER").strip().upper()
+    force_card = _parse_bool(os.getenv("ROYAL_FORCE_CARD"), False)
+
+    capital = _resolve_daily_allocation()
+    max_trades = min(int(os.getenv("ROYAL_MAX_TRADES", "15")), 15)
+    min_conv = float(os.getenv("ROYAL_MIN_CONV", "60.0"))
+    allow_entries = _parse_bool(os.getenv("ROYAL_ALLOW_NEW_ENTRIES"), True)
+
+    sq_parts = os.getenv("ROYAL_SQUARE_OFF_TIME", "15:15").split(":")
+    square_off_hhmm = (int(sq_parts[0]), int(sq_parts[1]))
+
+    data_token = (os.getenv("UPSTOX_ACCESS_TOKEN") or "").strip()
+    sandbox_token = (os.getenv("UPSTOX_SANDBOX_TOKEN") or "").strip()
+    tg_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    tg_targets = list(
+        dict.fromkeys(
+            x.strip()
+            for x in [
+                os.getenv("TELEGRAM_CHAT_ID", ""),
+                os.getenv("TELEGRAM_GROUP_ID", ""),
+                os.getenv("TELEGRAM_CHANNEL_ID", ""),
+            ]
+            if x and x.strip()
         )
-        LOG.warning(msg)
-        _send_text(tg_token, tg_chat, msg)
-        return
-
-    approved, rejected = collect_approved_proposals(SIGNALS_DIR, now_ist)
-
-    gated_proposals: List[dict] = []
-    for prop in approved:
-        sym = prop["symbol"]
-        ohlc = prop.get("first_5m_ohlc") or {
-            "open": prop.get("spot_ltp", 0.0),
-            "high": prop.get("spot_ltp", 0.0),
-            "low": prop.get("spot_ltp", 0.0),
-            "close": prop.get("spot_ltp", 0.0),
-        }
-        buf = update_first_5m_buffer(sym, ohlc, now_ist)
-        ok_buf, buf_reason = pulsar_style_post_buffer_ok(prop, buf, now_ist, require_after_0950=True)
-        if not ok_buf:
-            rejected.append((sym, buf_reason))
-            continue
-        prop["cache_30d_ready"] = bool(cache_30d.get("ready_30d"))
-        prop["first_5m_dir"] = buf.direction
-        gated_proposals.append(prop)
-
-    arena_selected, arena_rejected, day_done = rank_and_filter_proposals(
-        gated_proposals,
-        daily_capital_inr=effective_cfg.daily_capital_inr,
-        realized_pnl_inr=realized_pnl,
-        sentiment_bias=sentiment_bias,
-        max_active_bots=2,
-        max_loss_pct=effective_cfg.max_daily_loss_pct,
-        override_enabled=True,
     )
-    rejected.extend(arena_rejected)
-    update_leaderboard(raw_rows, proposals=gated_proposals, path=Path("reports/bot_competition_leaderboard.json"))
 
-    if day_done:
-        _send_text(tg_token, tg_chat, "[ROYAL_BOT] TRADE DONE FOR THE DAY — 60% capital drawdown cutoff triggered.")
-        return
+    is_trading_day, cal_reason = _is_nse_trading_day(now)
+    state = _load_state(state_path, capital)
+    max_loss_50_pct = float(state["starting_capital"]) * 0.50
+    effective_max_loss = min(abs(DAILY_MAX_LOSS), max_loss_50_pct) if DAILY_MAX_LOSS > 0 else max_loss_50_pct
 
-    executed = runner.run_cycle(INSTRUMENTS, approved_proposals=arena_selected, raw_iv_map={})
-    decision_ms = (time.perf_counter() - t0) * 1000.0
-    LOG.info("ROYAL_BOT v9 decided+executed in %.2f ms (selected=%d, executed=%d)", decision_ms, len(arena_selected), len(executed))
+    if stage in ("MORNING", "BRIEF") and data_token and _parse_bool(os.getenv("ROYAL_WARMUP_ENABLED"), True):
+        for _sym, _cfg in INDEX_CONFIG.items():
+            run_premarket_multitf_warmup(_sym, str(_cfg["underlier_key"]), data_token)
+    if _parse_bool(os.getenv("ROYAL_REFRESH_NEWS"), True):
+        try:
+            build_filtered_feed()
+        except Exception as exc:
+            logger.warning("build_filtered_feed failed (non-fatal): %s", exc)
+    try:
+        circulate_news_from_royal_bot()
+    except Exception as exc:
+        logger.warning("circulate_news_from_royal_bot failed (non-fatal): %s", exc)
 
-    tg_jobs: List[Tuple[bytes, str, str]] = [
-        (
-            render_gate_summary_png(now_ist, arena_selected, rejected),
-            "royal_gate_summary.png",
-            f"[ROYAL_BOT] Gate Summary ({decision_ms:.1f} ms) — Sentiment={sentiment_bias}",
+    if stage in ("MORNING", "BRIEF") and state.get("morning_brief_sent_date") != today_str:
+        brief = get_morning_brief_payload(float(state["starting_capital"]), float(state["cash"]))
+        morning_img = _render_morning_png(morning_card_path, exec_mode, brief, cal_reason)
+        _send_telegram_photo(
+            tg_token,
+            tg_targets,
+            morning_img,
+            f"Good morning | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}",
         )
+        state["morning_brief_sent_date"] = today_str
+
+    proposals = _load_proposals(proposals_path)
+    valid_selected = [
+        p for p in proposals
+        if isinstance(p, dict)
+        and str(p.get("symbol") or "").upper() in RULE_A_INDEX_PLAN
+        and float(p.get("conv") or 0.0) >= min_conv
+        and float(p.get("spot") or 0.0) > 0.0
+        and (now_ts - float(p.get("timestamp") or now_ts)) <= MAX_PROPOSAL_AGE_SEC
     ]
-    for sym, reason in rejected:
-        lot_size = INDEX_LOT_SIZES.get(sym, 1)
-        tg_jobs.append(
-            (
-                render_rejected_trade_png(now_ist, sym, "PROPOSAL", "ATM", lot_size, reason),
-                f"royal_reject_{sym}.png",
-                f"[ROYAL_BOT] Rejected {sym} ({reason})",
-            )
-        )
-    for p in executed:
-        sym = p["symbol"]
-        lot_size = INDEX_LOT_SIZES.get(sym, int(p.get("lot_size", 1)))
-        png = render_executed_trade_png(
-            now_ist=now_ist,
-            symbol=sym,
-            cycle=INDEX_CYCLES.get(sym, "INDEX"),
-            strike=str(p.get("strike", "ATM")),
-            lot_size=lot_size,
-            lots=1,
-            entry_price=float(p.get("entry_price", 0.0)),
-            mtf_stack=str(p.get("mtf_summary", "1W/3D/2D/1D + 5m")),
-            runner_pts=CONFIG.runner_trigger_pts,
-            sl_pct=CONFIG.sl_pct,
-        )
-        tg_jobs.append(
-            (
-                png,
-                f"royal_exec_{sym}.png",
-                f"[ROYAL_BOT] Executed {sym} @ {now_ist.strftime('%H:%M:%S IST')} ({decision_ms:.1f} ms)",
-            )
-        )
+    valid_selected.sort(key=lambda x: float(x.get("conv", 0.0)), reverse=True)
 
-    _dispatch_pngs_parallel(tg_token, tg_chat, tg_jobs)
+    force_square_off = (stage == "EOD") or (not is_trading_day) or (hhmm >= square_off_hhmm)
+    remaining_positions: List[Dict[str, Any]] = []
+    unrealized = 0.0
+
+    for pos in state["open_positions"]:
+        live_ltp = _fetch_live_option_ltp(str(pos.get("instrument_key") or ""), data_token)
+        ltp = float(live_ltp or pos.get("last_ltp") or pos["entry_ltp"])
+        peak = max(float(pos.get("peak_ltp", pos["entry_ltp"])), ltp)
+        pos["peak_ltp"] = peak
+        pos["last_ltp"] = ltp
+        use_plan_b_exits = bool(pos.get("use_plan_b_exits", False))
+        should_exit = False
+        exit_status = "PAPER_EXIT"
+        exit_reason = ""
+
+        if force_square_off:
+            should_exit = True
+            exit_status = "SQUARED_OFF"
+            exit_reason = "EOD_OR_HOLIDAY"
+        elif use_plan_b_exits:
+            should_exit, exit_reason = check_plan_b_exit(float(pos["entry_ltp"]), peak, ltp)
+            if should_exit:
+                exit_status = "PLAN_B_EXIT"
+        else:
+            sym_plan = RULE_A_INDEX_PLAN.get(str(pos.get("symbol") or "").upper())
+            base_trail = float(pos.get("trail_pct") or (sym_plan.base_trail_pct if sym_plan else TRAILING_STOP_PCT))
+            trail_pct = max(LONG_RUN_TRAILING_STOP_PCT, base_trail) if pos.get("long_run") else base_trail
+            trail_stop = peak * (1.0 - trail_pct / 100.0)
+            if ltp <= trail_stop:
+                should_exit = True
+                exit_reason = f"TRAIL_{trail_pct:.1f}%"
+
+        if should_exit:
+            if exec_mode == "SANDBOX" and sandbox_token:
+                _place_sandbox_order_v3(str(pos.get("instrument_key") or ""), int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
+            sell_turnover = ltp * int(pos["qty"])
+            sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
+            _accumulate_charges(state["charges_summary"], sell_charges)
+            gross = (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
+            net = gross - sell_charges["total"]
+            state["cash"] = float(state["cash"]) + sell_turnover - sell_charges["total"]
+            state["fees_paid"] = float(state["charges_summary"]["total"])
+            state["realized_pnl"] = float(state["realized_pnl"]) + net
+            reason_suffix = f" {exit_reason}" if exit_reason else ""
+            state["executions"].append({
+                "symbol": pos["symbol"],
+                "side": pos["side"],
+                "status": exit_status,
+                "order_id": pos["order_id"],
+                "detail": (
+                    f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix} "
+                    f"fee=INR {sell_charges['total']:.2f} (brok={sell_charges['brokerage']:.2f} "
+                    f"stt={sell_charges['stt']:.2f} exch={sell_charges['exchange_txn']:.2f} "
+                    f"sebi={sell_charges['sebi_ipft']:.2f} gst={sell_charges['gst']:.2f})"
+                ),
+            })
+        else:
+            unrealized += (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
+            remaining_positions.append(pos)
+
+    state["open_positions"] = remaining_positions
+    if force_square_off:
+        state["squared_off"] = True
+
+    total_pnl = float(state["realized_pnl"]) + unrealized
+    if total_pnl <= -effective_max_loss:
+        state["daily_loss_halted"] = True
+
+    _, rule_a_entries, rule_a_long_run = get_rule_a_window(now)
+    can_enter = stage == "CYCLE" and allow_entries and is_trading_day and rule_a_entries and ((9, 15) <= hhmm < square_off_hhmm) and not state.get("daily_loss_halted")
+    executed_this_tick = 0
+    open_symbols = {str(p["symbol"]).upper() for p in state["open_positions"]}
+    current_exposure = sum(float(p["entry_ltp"]) * int(p["qty"]) for p in state["open_positions"])
+    max_exposure = float(state["starting_capital"]) * (MAX_EXPOSURE_PCT / 100.0)
+
+    if can_enter:
+        for p in valid_selected:
+            if state["total_trades"] >= max_trades:
+                break
+            sym = str(p["symbol"]).upper()
+            if sym in open_symbols or (now_ts - float(state.get("last_trade_ts", {}).get(sym, 0.0))) < COOLDOWN_SEC:
+                continue
+            news_ctx = load_latest_news_for_symbol(sym)
+            if news_ctx.get("sudden_news") or news_ctx.get("fii_dumping"):
+                p = dict(p)
+                p["sudden_news"] = True
+                p["fii_dumping"] = bool(news_ctx.get("fii_dumping", False))
+                p["news_sentiment"] = str(news_ctx.get("news_sentiment") or p.get("news_sentiment") or "NEUTRAL")
+                p["conv"] = float(p.get("conv", 0.0)) + float(news_ctx.get("conviction_boost") or 0.0)
+            choice = auto_select_strategy(p, now_ts=now_ts, rule_a_long_run=rule_a_long_run, long_run_trail_pct=LONG_RUN_TRAILING_STOP_PCT)
+            if not choice.approved:
+                continue
+            plan_cfg = RULE_A_INDEX_PLAN.get(sym)
+            adx_val = float(p.get("adx_10") or 0.0)
+            if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
+                continue
+            cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token)
+            if not cinfo:
+                continue
+            qty, prem = int(cinfo["qty"]), float(cinfo["premium"])
+            notional = qty * prem
+            buy_charges = _calc_trade_charges(sym, "BUY", notional)
+            if (current_exposure + notional) > max_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
+                continue
+            order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
+            status = "PAPER_EXEC"
+            if exec_mode == "SANDBOX" and sandbox_token:
+                oid = _place_sandbox_order_v3(cinfo["instrument_key"], qty, "BUY", sandbox_token, "ROYAL_ENTRY")
+                if oid:
+                    order_id = oid
+                    status = "SANDBOX_EXEC"
+            _accumulate_charges(state["charges_summary"], buy_charges)
+            state["cash"] = float(state["cash"]) - notional - buy_charges["total"]
+            state["fees_paid"] = float(state["charges_summary"]["total"])
+            state["total_trades"] += 1
+            executed_this_tick += 1
+            current_exposure += notional
+            open_symbols.add(sym)
+            state.setdefault("last_trade_ts", {})[sym] = now_ts
+            state["executions"].append({
+                "symbol": sym,
+                "side": choice.side,
+                "status": status,
+                "order_id": order_id,
+                "detail": (
+                    f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}] "
+                    f"fee=INR {buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
+                    f"exch={buy_charges['exchange_txn']:.2f} stamp={buy_charges['stamp_duty']:.2f} "
+                    f"sebi={buy_charges['sebi_ipft']:.2f} gst={buy_charges['gst']:.2f})"
+                ),
+            })
+            base_trail = float(plan_cfg.base_trail_pct) if plan_cfg else TRAILING_STOP_PCT
+            state["open_positions"].append({
+                "symbol": sym, "side": choice.side, "qty": qty, "contract": cinfo["contract"],
+                "instrument_key": cinfo["instrument_key"], "entry_ltp": prem, "peak_ltp": prem,
+                "last_ltp": prem, "long_run": choice.long_run, "plan_name": choice.plan_name,
+                "use_plan_b_exits": choice.use_plan_b_exits, "trail_pct": base_trail, "order_id": order_id,
+            })
+
+    state["unrealized_pnl"] = unrealized
+    state["pnl"] = float(state["realized_pnl"]) + unrealized
+    state["fees_paid"] = float(state["charges_summary"]["total"])
+    state["executions"] = state["executions"][-20:]
+
+    if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
+        cs = state["charges_summary"]
+        executions_for_card = list(reversed(state["executions"]))
+        eod_summary_text = ""
+        if stage == "EOD":
+            eod_summary_text = (
+                f"Trades={state['total_trades']}/{max_trades} | TotalCharges=INR {cs['total']:.2f} "
+                f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
+                f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f})"
+            )
+            executions_for_card.append({
+                "symbol": "EOD",
+                "side": "CHARGES",
+                "status": "SUMMARY",
+                "order_id": "",
+                "detail": eod_summary_text,
+            })
+        card_payload = {
+            "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
+            "subtitle": (
+                f"Mode={exec_mode} | Stage={stage} | NSE={cal_reason} | "
+                f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
+                f"Charges: INR {cs['total']:.2f}"
+            ),
+            "exec_mode": exec_mode,
+            "capital": state["starting_capital"],
+            "pnl": state["pnl"],
+            "trades": f"{state['total_trades']}/{max_trades}",
+            "loss_halt_limit": effective_max_loss,
+            "executions": executions_for_card,
+        }
+        img_path = render_audit_card(str(card_path), card_payload)
+        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {exec_mode}/{cal_reason}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
+        if eod_summary_text:
+            caption = f"{caption} | {eod_summary_text}"
+        _send_telegram_photo(tg_token, tg_targets, img_path, caption)
+        state["last_card_ts"] = now_ts
+
+    _save_state(state_path, state)
 
 
 if __name__ == "__main__":
-    main()
+    if _parse_bool(os.getenv("ROYAL_CONTINUOUS"), False):
+        interval = max(5, int(os.getenv("ROYAL_LOOP_INTERVAL_SEC", "15")))
+        end_parts = (os.getenv("ROYAL_END_LOOP_TIME") or "15:30").split(":")
+        end_hhmm = (int(end_parts[0]), int(end_parts[1]))
+        while True:
+            main()
+            now_loop = datetime.now(IST)
+            if (now_loop.hour, now_loop.minute) >= end_hhmm:
+                break
+            time.sleep(interval)
+    else:
+        main()
