@@ -22,7 +22,7 @@ on:
           - PAPER
           - SANDBOX
       test_once:
-        description: "Run 1 cycle now (ignores 12:30/15:15 IST cutoff for testing)"
+        description: "Run 1 cycle now (ignores 12:30/15:30 IST cutoff for testing)"
         required: true
         default: "false"
         type: choice
@@ -180,7 +180,7 @@ jobs:
           name: royal-trade-state
           path: .
 
-      - name: Run Afternoon Loop (until 15:15 IST)
+      - name: Run Afternoon Loop (until 15:30 IST)
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
@@ -196,8 +196,8 @@ jobs:
           TEST_ONCE_NORM=$(printf '%s' "$TEST_ONCE" | tr '[:upper:]' '[:lower:]')
           while true; do
             NOW_HM=$(date +%H%M)
-            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1515" ]; then
-              echo "Reached 15:15 IST cutoff; ending afternoon loop."
+            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1530" ]; then
+              echo "Reached 15:30 IST cutoff; ending afternoon loop."
               break
             fi
 
