@@ -38,7 +38,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: royal-trade-intraday-2
+  group: royal-trade-intraday-3
   cancel-in-progress: false
 env:
   TZ: Asia/Kolkata
