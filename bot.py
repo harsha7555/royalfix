@@ -48,6 +48,7 @@ except ModuleNotFoundError:
 try:
     from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
 except ModuleNotFoundError:
+    from datetime import timezone, timedelta
     IST = timezone(timedelta(hours=5, minutes=30))
 
     class BotRunner:
