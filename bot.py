@@ -45,7 +45,28 @@ except ModuleNotFoundError:
     INDEX_CYCLES = {}
     INDEX_LOT_SIZES = {}
     INSTRUMENTS = {}
-from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
+try:
+    from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
+except ModuleNotFoundError:
+    IST = timezone(timedelta(hours=5, minutes=30))
+
+    class BotRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class TelegramNotifier:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def send_text(self, *args, **kwargs):
+            return None
+
+        def send_photo(self, *args, **kwargs):
+            return None
+
+    class UpstoxV3Client:
+        def __init__(self, *args, **kwargs):
+            pass
 from royal_buffer_gate import (
     pulsar_style_post_buffer_ok,
     update_first_5m_buffer,
