@@ -86,7 +86,7 @@ jobs:
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
-          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once || 'false' }}
+          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once == 'true' && 'true' || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -95,6 +95,7 @@ jobs:
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
           set -e
+          TEST_ONCE_NORM=$(printf '%s' "$TEST_ONCE" | tr '[:upper:]' '[:lower:]')
           python news_bot.py || echo "WARN: news_bot.py failed (non-fatal)"
 
           STAGE="${{ github.event.inputs.mode || 'MORNING' }}"
@@ -108,7 +109,7 @@ jobs:
 
           while true; do
             NOW_HM=$(date +%H%M)
-            if [ "$TEST_ONCE" != "true" ] && [ "$NOW_HM" -ge "1230" ]; then
+            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1230" ]; then
               echo "Reached 12:30 IST cutoff; ending morning loop."
               break
             fi
@@ -129,7 +130,7 @@ jobs:
 
             ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
-            if [ "$TEST_ONCE" = "true" ]; then
+            if [ "$TEST_ONCE_NORM" = "true" ]; then
               echo "TEST_ONCE enabled; exiting morning loop after 1 cycle."
               break
             fi
@@ -145,7 +146,7 @@ jobs:
             state/royal_proposals.json
             state/royal_bot_state.json
             artifacts/*.png
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 7
 
   session-afternoon:
@@ -184,7 +185,7 @@ jobs:
         env:
           ROYAL_EXEC_MODE: ${{ github.event.inputs.exec_mode || 'PAPER' }}
           TEST_ONCE: ${{ github.event.inputs.test_once || 'false' }}
-          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once || 'false' }}
+          ROYAL_FORCE_CARD: ${{ github.event.inputs.test_once == 'true' && 'true' || 'false' }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           UPSTOX_SANDBOX_TOKEN: ${{ secrets.UPSTOX_SANDBOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -193,9 +194,10 @@ jobs:
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
           set -e
+          TEST_ONCE_NORM=$(printf '%s' "$TEST_ONCE" | tr '[:upper:]' '[:lower:]')
           while true; do
             NOW_HM=$(date +%H%M)
-            if [ "$TEST_ONCE" != "true" ] && [ "$NOW_HM" -ge "1515" ]; then
+            if [ "$TEST_ONCE_NORM" != "true" ] && [ "$NOW_HM" -ge "1515" ]; then
               echo "Reached 15:15 IST cutoff; ending afternoon loop."
               break
             fi
@@ -216,7 +218,7 @@ jobs:
 
             ROYAL_STAGE=CYCLE python bot.py --stage CYCLE --exec-mode "$ROYAL_EXEC_MODE" || echo "WARN: bot.py cycle exited non-zero"
 
-            if [ "$TEST_ONCE" = "true" ]; then
+            if [ "$TEST_ONCE_NORM" = "true" ]; then
               echo "TEST_ONCE enabled; exiting afternoon loop after 1 cycle."
               break
             fi
@@ -232,7 +234,7 @@ jobs:
             state/royal_proposals.json
             state/royal_bot_state.json
             artifacts/*.png
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 7
 
   session-eod:
@@ -289,5 +291,5 @@ jobs:
             state/royal_proposals.json
             state/royal_bot_state.json
             artifacts/*.png
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14
