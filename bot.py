@@ -38,7 +38,19 @@ except ModuleNotFoundError:
 
     def update_leaderboard(*args, **kwargs):
         return None
-from config import CONFIG, INDEX_CYCLES, INDEX_LOT_SIZES, INSTRUMENTS
+try:
+    try:
+    from config import CONFIG, INDEX_CYCLES, INDEX_LOT_SIZES, INSTRUMENTS
+except ModuleNotFoundError:
+    CONFIG = {}
+    INDEX_CYCLES = {}
+    INDEX_LOT_SIZES = {}
+    INSTRUMENTS = {}
+except ModuleNotFoundError:
+    CONFIG = {}
+    INDEX_CYCLES = {}
+    INDEX_LOT_SIZES = {}
+    INSTRUMENTS = {}
 from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
 from royal_buffer_gate import (
     pulsar_style_post_buffer_ok,
