@@ -141,7 +141,7 @@ jobs:
 
       - name: Upload morning artifacts & state
         if: always()
-        uses: actions/upload-artifact@v8
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-state
           path: |
@@ -231,7 +231,7 @@ jobs:
 
       - name: Upload afternoon artifacts & state
         if: always()
-        uses: actions/upload-artifact@v8
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-state
           path: |
@@ -290,7 +290,7 @@ jobs:
 
       - name: Upload final EOD artifacts
         if: always()
-        uses: actions/upload-artifact@v8
+        uses: actions/upload-artifact@v7
         with:
           name: royal-trade-eod
           path: |
