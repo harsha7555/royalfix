@@ -276,10 +276,18 @@ def main() -> None:
 
     if mode == "EOD":
         st = getattr(runner, "state", None) or {}
-    raw_rows = (st.get("closed_trades") if isinstance(st, dict) else getattr(st, "closed_trades", [])) or []
+        raw_rows = (
+            st.get("closed_trades")
+            if isinstance(st, dict)
+            else getattr(st, "closed_trades", [])
+        ) or []
         ledger = [TradeLedgerRow(**r) if isinstance(r, dict) else r for r in raw_rows]
-        rejected = list(getattr(runner.state, "skips", []) or [])
-        runner_overrides = int(getattr(runner.state, "runner_overrides", 0))
+        rejected = list(
+            (st.get("skips") if isinstance(st, dict) else getattr(st, "skips", [])) or []
+        )
+        runner_overrides = int(
+            (st.get("runner_overrides", 0) if isinstance(st, dict) else getattr(st, "runner_overrides", 0)) or 0
+        )
         fees = estimate_upstox_options_fees(ledger)
         _sync_closed_trade_failures(Path(__file__).resolve().parent, raw_rows)
         update_leaderboard(raw_rows, proposals=[], path=Path("reports/bot_competition_leaderboard.json"))
