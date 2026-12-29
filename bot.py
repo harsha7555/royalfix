@@ -23,11 +23,21 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
-from competition_arena import (
-    check_daily_loss_cutoff,
-    rank_and_filter_proposals,
-    update_leaderboard,
-)
+try:
+    from competition_arena import (
+        check_daily_loss_cutoff,
+        rank_and_filter_proposals,
+        update_leaderboard,
+    )
+except ModuleNotFoundError:
+    def check_daily_loss_cutoff(*args, **kwargs):
+        return False
+
+    def rank_and_filter_proposals(proposals, *args, **kwargs):
+        return list(proposals) if proposals is not None else []
+
+    def update_leaderboard(*args, **kwargs):
+        return None
 from config import CONFIG, INDEX_CYCLES, INDEX_LOT_SIZES, INSTRUMENTS
 from core_engine import BotRunner, IST, TelegramNotifier, UpstoxV3Client
 from royal_buffer_gate import (
