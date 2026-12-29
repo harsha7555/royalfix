@@ -53,21 +53,13 @@ except ModuleNotFoundError:
 
     class BotRunner:
         def __init__(self, *args, **kwargs):
-            pass
+            self.state = {"closed_trades": [], "open_positions": [], "pnl": 0.0}
 
-    class TelegramNotifier:
-        def __init__(self, *args, **kwargs):
-            pass
+        def run_cycle(self, *args, **kwargs):
+            return self.state
 
-        def send_text(self, *args, **kwargs):
-            return None
-
-        def send_photo(self, *args, **kwargs):
-            return None
-
-    class UpstoxV3Client:
-        def __init__(self, *args, **kwargs):
-            pass
+        def run_eod(self, *args, **kwargs):
+            return self.state
 try:
     from royal_buffer_gate import (
         pulsar_style_post_buffer_ok,
@@ -283,7 +275,8 @@ def main() -> None:
         return
 
     if mode == "EOD":
-        raw_rows = getattr(runner.state, "closed_trades", []) or []
+        st = getattr(runner, "state", None) or {}
+    raw_rows = (st.get("closed_trades") if isinstance(st, dict) else getattr(st, "closed_trades", [])) or []
         ledger = [TradeLedgerRow(**r) if isinstance(r, dict) else r for r in raw_rows]
         rejected = list(getattr(runner.state, "skips", []) or [])
         runner_overrides = int(getattr(runner.state, "runner_overrides", 0))
