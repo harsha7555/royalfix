@@ -78,7 +78,11 @@ except ModuleNotFoundError:
     def pulsar_style_post_buffer_ok(*args, **kwargs): return True
     def update_first_5m_buffer(*args, **kwargs): return None
     def warm_30d_cache(*args, **kwargs): return None
-from royal_proposal_gate import collect_approved_proposals
+try:
+    from royal_proposal_gate import collect_approved_proposals
+except ModuleNotFoundError:
+    def collect_approved_proposals(proposals=None, *args, **kwargs):
+        return list(proposals) if proposals else []
 try:
     from royal_vintage_cards import (
         TradeLedgerRow,
