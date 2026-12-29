@@ -171,13 +171,31 @@ def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) ->
             snap["ltp"] = ltp
     item["ohlc_snapshot"] = snap
 
-    snap_vol = snap.get("volume")
-    if snap_vol in (None, 0, 0.0):
-        item["volume_source"] = "INDEX_NA"
+    live_ohlc = item.get("live_ohlc") if isinstance(item.get("live_ohlc"), dict) else {}
+    base_ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
+
+    vol_val = None
+    vol_source = "INDEX_NA"
+    for candidate, src in (
+        (live_ohlc.get("volume"), "UPSTOX_V3_LIVE"),
+        (snap.get("volume"), "UPSTOX_V3"),
+        (base_ohlc.get("volume"), "UPSTOX_V3_OHLC"),
+    ):
+        try:
+            v = float(candidate)
+            if v > 0.0:
+                vol_val = v
+                vol_source = src
+                break
+        except (TypeError, ValueError):
+            continue
+
+    item["volume_source"] = vol_source
+    if vol_val is None:
         if item.get("volume_ratio") in (None, 0, 0.0):
             item["volume_ratio"] = 1.0
     else:
-        item["volume_source"] = "UPSTOX_V3"
+        item["volume"] = vol_val
 
     item.setdefault("fii_consecutive_dump_days", fii_dump_days)
     return item
@@ -257,9 +275,20 @@ def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) ->
         entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
         if not isinstance(entry, dict):
             return None
-        live_ohlc = entry.get("live_ohlc") or entry.get("ohlc") or {}
-        val = float(entry.get("last_price") or live_ohlc.get("close") or 0.0)
-        return val if val > 0.0 else None
+        live_ohlc = entry.get("live_ohlc") or {}
+        ohlc = entry.get("ohlc") or {}
+        for candidate in (
+            entry.get("last_price"),
+            live_ohlc.get("close"),
+            ohlc.get("close"),
+        ):
+            try:
+                val = float(candidate)
+                if val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+        return None
     except Exception:
         return None
 
