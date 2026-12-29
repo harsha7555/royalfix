@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -140,6 +141,63 @@ def _is_nse_trading_day(now_ist: datetime) -> Tuple[bool, str]:
     return True, "OPEN"
 
 
+def resolve_ltp(payload: Dict[str, Any]) -> float:
+    snap = payload.get("ohlc_snapshot") if isinstance(payload.get("ohlc_snapshot"), dict) else {}
+    for candidate in (
+        snap.get("ltp"),
+        payload.get("ltp"),
+        snap.get("close"),
+        payload.get("close"),
+        payload.get("spot"),
+    ):
+        try:
+            val = float(candidate)
+            if val > 0.0:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
+
+def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) -> Dict[str, Any]:
+    item = dict(payload)
+    snap = item.get("ohlc_snapshot")
+    if not isinstance(snap, dict):
+        snap = {}
+    ltp = resolve_ltp(item)
+    if ltp > 0.0:
+        item["ltp"] = ltp
+        if not snap.get("ltp"):
+            snap["ltp"] = ltp
+    item["ohlc_snapshot"] = snap
+
+    snap_vol = snap.get("volume")
+    if snap_vol in (None, 0, 0.0):
+        item["volume_source"] = "INDEX_NA"
+        if item.get("volume_ratio") in (None, 0, 0.0):
+            item["volume_ratio"] = 1.0
+    else:
+        item["volume_source"] = "UPSTOX_V3"
+
+    item.setdefault("fii_consecutive_dump_days", fii_dump_days)
+    return item
+
+
+def compute_eod_exit_metrics(position: Dict[str, Any], contract_ltp: Optional[float], fee_total: float) -> Dict[str, Any]:
+    entry_price = float(position["entry_ltp"])
+    qty = int(position["qty"])
+    side = str(position.get("side") or "BUY").upper()
+    exit_price = float(contract_ltp) if (contract_ltp is not None and float(contract_ltp) > 0.0) else entry_price
+    gross_pnl = (exit_price - entry_price) * qty if side in ("BUY", "CE", "PE") else (entry_price - exit_price) * qty
+    net_pnl = gross_pnl - float(fee_total)
+    return {
+        "exit_price": round(exit_price, 2),
+        "gross_pnl": round(gross_pnl, 2),
+        "net_pnl": round(net_pnl, 2),
+        "exit_price_source": "CONTRACT_LTP" if (contract_ltp and float(contract_ltp) > 0.0) else "ENTRY_FALLBACK",
+    }
+
+
 def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
@@ -248,7 +306,7 @@ def _place_sandbox_order_v3(
 
 
 def _paper_fallback_premium(symbol: str, spot: float, proposal: Dict[str, Any]) -> float:
-    prop_ltp = float(proposal.get("ltp") or 0.0)
+    prop_ltp = resolve_ltp(proposal)
     if prop_ltp > 0.0:
         return round(prop_ltp, 2)
     ratio = {"NIFTY": 0.008, "BANKNIFTY": 0.010, "MIDCPNIFTY": 0.009, "SENSEX": 0.009}.get(symbol, 0.009)
@@ -331,13 +389,15 @@ def _load_proposals(proposals_path: Path) -> List[Dict[str, Any]]:
         raw = json.loads(proposals_path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             return []
-        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl", "fii_consecutive_dump_days")
+        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl")
+        normalized: List[Dict[str, Any]] = []
         for item in raw:
             if isinstance(item, dict):
                 missing = [k for k in expected_keys if k not in item]
                 if missing:
                     logger.warning("Producer payload missing optional keys for %s: %s", item.get("symbol"), ", ".join(missing))
-        return raw
+                normalized.append(normalize_market_payload(item, fii_dump_days=0))
+        return normalized
     except Exception:
         return []
 
@@ -363,6 +423,7 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
         "last_trade_ts": {},
         "last_sig": "",
         "last_card_ts": 0.0,
+        "last_card_hashes": [],
         "morning_brief_sent_date": "",
         "squared_off": False,
         "daily_loss_halted": False,
@@ -384,7 +445,37 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
 
 def _save_state(state_path: Path, state: Dict[str, Any]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    if state_path.exists():
+        try:
+            existing = json.loads(state_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(existing, dict)
+                and existing.get("date") == state.get("date")
+                and int(existing.get("total_trades") or 0) > 0
+                and int(state.get("total_trades") or 0) == 0
+                and not existing.get("executions")
+                and not state.get("executions")
+            ):
+                logger.warning("Blocked empty state overwrite for %s", state.get("date"))
+                return
+        except Exception:
+            pass
+    tmp_path = state_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path.replace(state_path)
+
+
+def _should_send_card(state: Dict[str, Any], caption: str, img_path: str) -> bool:
+    p = Path(img_path)
+    size = p.stat().st_size if p.exists() else 0
+    digest = hashlib.sha256(f"{caption}|{size}".encode("utf-8")).hexdigest()
+    hashes = list(state.get("last_card_hashes") or [])
+    if digest in hashes[-10:]:
+        logger.info("TG sendPhoto skipped: duplicate card fingerprint")
+        return False
+    hashes.append(digest)
+    state["last_card_hashes"] = hashes[-100:]
+    return True
 
 
 def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> None:
@@ -483,6 +574,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
 
     is_trading_day, cal_reason = _is_nse_trading_day(now)
+    market_status = "CLOSED" if stage == "EOD" else cal_reason
     state = _load_state(state_path, capital)
     max_loss_50_pct = float(state["starting_capital"]) * 0.50
     effective_max_loss = min(abs(DAILY_MAX_LOSS), max_loss_50_pct) if DAILY_MAX_LOSS > 0 else max_loss_50_pct
@@ -502,13 +594,10 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if stage in ("MORNING", "BRIEF") and state.get("morning_brief_sent_date") != today_str:
         brief = get_morning_brief_payload(float(state["starting_capital"]), float(state["cash"]))
-        morning_img = _render_morning_png(morning_card_path, exec_mode, brief, cal_reason)
-        _send_telegram_photo(
-            tg_token,
-            tg_targets,
-            morning_img,
-            f"Good morning | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}",
-        )
+        morning_img = _render_morning_png(morning_card_path, exec_mode, brief, market_status)
+        morning_caption = f"Good morning | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}"
+        if _should_send_card(state, morning_caption, morning_img):
+            _send_telegram_photo(tg_token, tg_targets, morning_img, morning_caption)
         state["morning_brief_sent_date"] = today_str
 
     proposals = _load_proposals(proposals_path)
@@ -561,8 +650,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             sell_turnover = ltp * int(pos["qty"])
             sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
             _accumulate_charges(state["charges_summary"], sell_charges)
-            gross = (ltp - float(pos["entry_ltp"])) * int(pos["qty"])
-            net = gross - sell_charges["total"]
+            exit_metrics = compute_eod_exit_metrics(pos, live_ltp, sell_charges["total"])
+            net = float(exit_metrics["net_pnl"])
             state["cash"] = float(state["cash"]) + sell_turnover - sell_charges["total"]
             state["fees_paid"] = float(state["charges_summary"]["total"])
             state["realized_pnl"] = float(state["realized_pnl"]) + net
@@ -692,7 +781,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         card_payload = {
             "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
             "subtitle": (
-                f"Mode={exec_mode} | Stage={stage} | NSE={cal_reason} | "
+                f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | "
                 f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
                 f"Charges: INR {cs['total']:.2f}"
             ),
@@ -704,10 +793,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             "executions": executions_for_card,
         }
         img_path = render_audit_card(str(card_path), card_payload)
-        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {exec_mode}/{cal_reason}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
+        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {exec_mode}/{market_status}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
         if eod_summary_text:
             caption = f"{caption} | {eod_summary_text}"
-        _send_telegram_photo(tg_token, tg_targets, img_path, caption)
+        if force_card or _should_send_card(state, caption, img_path):
+            _send_telegram_photo(tg_token, tg_targets, img_path, caption)
         state["last_card_ts"] = now_ts
 
     _save_state(state_path, state)
