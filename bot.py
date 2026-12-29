@@ -39,13 +39,7 @@ except ModuleNotFoundError:
     def update_leaderboard(*args, **kwargs):
         return None
 try:
-    try:
     from config import CONFIG, INDEX_CYCLES, INDEX_LOT_SIZES, INSTRUMENTS
-except ModuleNotFoundError:
-    CONFIG = {}
-    INDEX_CYCLES = {}
-    INDEX_LOT_SIZES = {}
-    INSTRUMENTS = {}
 except ModuleNotFoundError:
     CONFIG = {}
     INDEX_CYCLES = {}
