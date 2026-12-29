@@ -42,6 +42,7 @@ FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
 
 UPSTOX_OPTION_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
 UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
+UPSTOX_V3_LTP_URL = "https://api.upstox.com/v3/market-quote/ltp"
 UPSTOX_SANDBOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
 
 NSE_HOLIDAYS_2026 = {
@@ -121,7 +122,7 @@ def _accumulate_charges(summary: Dict[str, float], leg_charges: Dict[str, float]
         summary[key] = round(float(summary.get(key) or 0.0) + float(leg_charges.get(key) or 0.0), 2)
 
 
-def _parse_bool(val: Optional[str], default: bool = True) -> bool:
+def _parse_bool(val: Optional[str], default: bool = False) -> bool:
     if val is None or not str(val).strip():
         return default
     return str(val).strip().lower() in ("1", "true", "yes", "on")
@@ -174,21 +175,42 @@ def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
             timeout=6,
         )
         if resp.status_code != 200:
+            logger.warning("Upstox contracts HTTP %s for %s", resp.status_code, symbol)
             return []
         data = (resp.json() or {}).get("data") or []
         return data if isinstance(data, list) else []
-    except Exception:
+    except Exception as exc:
+        logger.warning("Upstox contracts error for %s: %s", symbol, exc)
         return []
 
 
 def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) -> Optional[float]:
     if not token or not instrument_key:
         return None
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
         resp = requests.get(
             UPSTOX_V3_OHLC_URL,
             params={"instrument_key": instrument_key, "interval": "1d"},
-            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
+            if isinstance(entry, dict):
+                live_ohlc = entry.get("live_ohlc") or entry.get("ohlc") or {}
+                val = float(entry.get("last_price") or live_ohlc.get("close") or 0.0)
+                if val > 0.0:
+                    return val
+    except Exception:
+        pass
+
+    try:
+        resp = requests.get(
+            UPSTOX_V3_LTP_URL,
+            params={"instrument_key": instrument_key},
+            headers=headers,
             timeout=timeout,
         )
         if resp.status_code != 200:
@@ -197,8 +219,7 @@ def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) ->
         entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
         if not isinstance(entry, dict):
             return None
-        live_ohlc = entry.get("live_ohlc") or entry.get("ohlc") or {}
-        val = float(entry.get("last_price") or live_ohlc.get("close") or 0.0)
+        val = float(entry.get("last_price") or entry.get("ltp") or 0.0)
         return val if val > 0.0 else None
     except Exception:
         return None
@@ -270,12 +291,17 @@ def _select_option_contract(
         candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
 
     contracts = _fetch_upstox_contracts(symbol, token)
+    if not contracts:
+        logger.warning("SKIP_NO_CONTRACTS for %s (token_present=%s)", symbol, bool(token))
+        return None
+
     expiry_label, dte = _next_expiry_str(symbol, now_ist.date())
     iv = float(proposal.get("iv") or 0.18)
     d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
 
     best: Optional[Dict[str, Any]] = None
     best_score = -1e9
+    saw_zero_ltp = False
     for strike in candidate_strikes:
         strike_f = float(strike)
         matched = next(
@@ -287,6 +313,7 @@ def _select_option_contract(
         inst_key = str(matched.get("instrument_key") or "")
         live_ltp = _fetch_live_option_ltp(inst_key, token)
         if live_ltp is None or live_ltp <= 0.0:
+            saw_zero_ltp = True
             continue
         buy_charges = _calc_trade_charges(symbol, "BUY", live_ltp * lot)
         if (live_ltp * lot + buy_charges["total"]) > cash_available:
@@ -310,6 +337,8 @@ def _select_option_contract(
                 "moneyness": moneyness,
                 "instrument_key": inst_key,
             }
+    if not best and saw_zero_ltp:
+        logger.warning("SKIP_NO_OPTION_LTP for %s %s (strikes=%s)", symbol, side, candidate_strikes)
     return best
 
 
@@ -320,12 +349,6 @@ def _load_proposals(proposals_path: Path) -> List[Dict[str, Any]]:
         raw = json.loads(proposals_path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             return []
-        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl", "fii_consecutive_dump_days")
-        for item in raw:
-            if isinstance(item, dict):
-                missing = [k for k in expected_keys if k not in item]
-                if missing:
-                    logger.warning("Producer payload missing optional keys for %s: %s", item.get("symbol"), ", ".join(missing))
         return raw
     except Exception:
         return []
@@ -373,7 +396,9 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
 
 def _save_state(state_path: Path, state: Dict[str, Any]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path = state_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp_path, state_path)
 
 
 def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> None:
