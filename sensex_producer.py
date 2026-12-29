@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import time
@@ -122,7 +123,26 @@ def save_own_state(proposal: Dict[str, Any]) -> None:
     BOT_STATE_PATH.write_text(json.dumps(proposal, indent=2), encoding="utf-8")
 
 
+def _upsert_proposals_file(out_path: Path, proposal: Dict[str, Any]) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = []
+    if out_path.exists():
+        try:
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                existing = [x for x in loaded if isinstance(x, dict) and str(x.get("symbol") or "").upper() != SYMBOL]
+        except Exception:
+            existing = []
+    existing.append(proposal)
+    out_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--out", default=str(PROPOSALS_PATH))
+    args, _ = parser.parse_known_args()
+    out_path = Path(args.out)
+
     token = (os.getenv("UPSTOX_ACCESS_TOKEN") or "").strip()
     warmup = run_premarket_multitf_warmup(SYMBOL, UNDERLIER_KEY, token)
     ohlc = fetch_own_ohlc_chart(token, interval="1d")
@@ -145,4 +165,5 @@ if __name__ == "__main__":
         ohlc_snapshot=ohlc,
     )
     save_own_state(prop)
+    _upsert_proposals_file(out_path, prop)
     print(json.dumps(prop))
