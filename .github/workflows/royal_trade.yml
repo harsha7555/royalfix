@@ -79,7 +79,7 @@ jobs:
         continue-on-error: true
         with:
           name: royal-trade-state
-          path: state
+          path: .
 
       - name: Run Morning Brief + Morning Loop (until 12:30 IST)
         env:
@@ -178,7 +178,7 @@ jobs:
         continue-on-error: true
         with:
           name: royal-trade-state
-          path: state
+          path: .
 
       - name: Run Afternoon Loop (until 15:15 IST)
         env:
@@ -266,7 +266,7 @@ jobs:
         continue-on-error: true
         with:
           name: royal-trade-state
-          path: state
+          path: .
 
       - name: Run EOD Summary & Audit Card
         env:
