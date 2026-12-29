@@ -174,10 +174,12 @@ def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
             timeout=6,
         )
         if resp.status_code != 200:
+            logger.warning("Option contracts HTTP %s for %s", resp.status_code, symbol)
             return []
         data = (resp.json() or {}).get("data") or []
         return data if isinstance(data, list) else []
-    except Exception:
+    except Exception as exc:
+        logger.warning("Option contracts error for %s: %s", symbol, exc)
         return []
 
 
@@ -270,6 +272,9 @@ def _select_option_contract(
         candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
 
     contracts = _fetch_upstox_contracts(symbol, token)
+    if not contracts:
+        logger.info("SKIP %s: no Upstox option contracts returned", symbol)
+        return None
     expiry_label, dte = _next_expiry_str(symbol, now_ist.date())
     iv = float(proposal.get("iv") or 0.18)
     d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
@@ -310,6 +315,8 @@ def _select_option_contract(
                 "moneyness": moneyness,
                 "instrument_key": inst_key,
             }
+    if not best:
+        logger.info("SKIP %s: no eligible contract with live LTP/cash/theta", symbol)
     return best
 
 
@@ -581,6 +588,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     _, rule_a_entries, rule_a_long_run = get_rule_a_window(now)
     can_enter = stage == "CYCLE" and allow_entries and is_trading_day and rule_a_entries and ((9, 15) <= hhmm < square_off_hhmm) and not state.get("daily_loss_halted")
+    if not can_enter:
+        logger.info("Entries blocked: stage=%s allow=%s open_day=%s rule_a_entries=%s hhmm=%s halted=%s", stage, allow_entries, is_trading_day, rule_a_entries, hhmm, state.get("daily_loss_halted"))
     executed_this_tick = 0
     open_symbols = {str(p["symbol"]).upper() for p in state["open_positions"]}
     current_exposure = sum(float(p["entry_ltp"]) * int(p["qty"]) for p in state["open_positions"])
@@ -602,10 +611,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                 p["conv"] = float(p.get("conv", 0.0)) + float(news_ctx.get("conviction_boost") or 0.0)
             choice = auto_select_strategy(p, now_ts=now_ts, rule_a_long_run=rule_a_long_run, long_run_trail_pct=LONG_RUN_TRAILING_STOP_PCT)
             if not choice.approved:
+                logger.info("SKIP %s router rejected: %s", sym, choice.reason)
                 continue
             plan_cfg = RULE_A_INDEX_PLAN.get(sym)
             adx_val = float(p.get("adx_10") or 0.0)
-            if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
+            if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and plan_cfg.min_adx > 0.0 and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
+                logger.info("SKIP %s low ADX %.2f < %.2f", sym, adx_val, plan_cfg.min_adx)
                 continue
             cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token)
             if not cinfo:
@@ -614,6 +625,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             notional = qty * prem
             buy_charges = _calc_trade_charges(sym, "BUY", notional)
             if (current_exposure + notional) > max_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
+                logger.info("SKIP %s exposure/cash limit", sym)
                 continue
             order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
             status = "PAPER_EXEC"
