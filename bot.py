@@ -42,6 +42,7 @@ MAX_PROPOSAL_AGE_SEC = int(os.getenv("ROYAL_MAX_PROPOSAL_AGE_SEC", "300"))
 FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
 
 UPSTOX_OPTION_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
+UPSTOX_V3_LTP_URL = "https://api.upstox.com/v3/market-quote/ltp"
 UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
 UPSTOX_SANDBOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
 
@@ -141,6 +142,25 @@ def _is_nse_trading_day(now_ist: datetime) -> Tuple[bool, str]:
     return True, "OPEN"
 
 
+def is_valid_ltp(value: Any, ref: Optional[float] = None, max_jump_pct: float = 250.0) -> bool:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(val) or val <= 0.0:
+        return False
+    if ref is not None:
+        try:
+            ref_val = float(ref)
+            if math.isfinite(ref_val) and ref_val > 0.0:
+                jump_pct = abs(val - ref_val) / ref_val * 100.0
+                if jump_pct > max_jump_pct:
+                    return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 def resolve_ltp(payload: Dict[str, Any]) -> float:
     snap = payload.get("ohlc_snapshot") if isinstance(payload.get("ohlc_snapshot"), dict) else {}
     for candidate in (
@@ -150,12 +170,8 @@ def resolve_ltp(payload: Dict[str, Any]) -> float:
         payload.get("close"),
         payload.get("spot"),
     ):
-        try:
-            val = float(candidate)
-            if val > 0.0:
-                return val
-        except (TypeError, ValueError):
-            continue
+        if is_valid_ltp(candidate):
+            return round(float(candidate), 2)
     return 0.0
 
 
@@ -167,7 +183,7 @@ def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) ->
     ltp = resolve_ltp(item)
     if ltp > 0.0:
         item["ltp"] = ltp
-        if not snap.get("ltp"):
+        if not is_valid_ltp(snap.get("ltp")):
             snap["ltp"] = ltp
     item["ohlc_snapshot"] = snap
 
@@ -183,7 +199,7 @@ def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) ->
     ):
         try:
             v = float(candidate)
-            if v > 0.0:
+            if math.isfinite(v) and v > 0.0:
                 vol_val = v
                 vol_source = src
                 break
@@ -205,14 +221,15 @@ def compute_eod_exit_metrics(position: Dict[str, Any], contract_ltp: Optional[fl
     entry_price = float(position["entry_ltp"])
     qty = int(position["qty"])
     side = str(position.get("side") or "BUY").upper()
-    exit_price = float(contract_ltp) if (contract_ltp is not None and float(contract_ltp) > 0.0) else entry_price
+    has_live = is_valid_ltp(contract_ltp)
+    exit_price = float(contract_ltp) if has_live else entry_price
     gross_pnl = (exit_price - entry_price) * qty if side in ("BUY", "CE", "PE") else (entry_price - exit_price) * qty
     net_pnl = gross_pnl - float(fee_total)
     return {
         "exit_price": round(exit_price, 2),
         "gross_pnl": round(gross_pnl, 2),
         "net_pnl": round(net_pnl, 2),
-        "exit_price_source": "CONTRACT_LTP" if (contract_ltp and float(contract_ltp) > 0.0) else "ENTRY_FALLBACK",
+        "exit_price_source": "CONTRACT_LTP" if has_live else "ENTRY_FALLBACK",
     }
 
 
@@ -259,35 +276,68 @@ def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
         return []
 
 
-def _fetch_live_option_ltp(instrument_key: str, token: str, timeout: int = 6) -> Optional[float]:
+def _extract_quote_entries(data: Any, instrument_key: str) -> List[Dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    entries: List[Dict[str, Any]] = []
+    for key in (instrument_key, instrument_key.replace("|", ":")):
+        item = data.get(key)
+        if isinstance(item, dict):
+            entries.append(item)
+    if not entries:
+        for item in data.values():
+            if isinstance(item, dict):
+                entries.append(item)
+    return entries
+
+
+def _fetch_live_option_ltp(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Optional[float]:
     if not token or not instrument_key:
         return None
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+
+    # 1) Try Upstox V3 LTP endpoint first
+    try:
+        resp = requests.get(
+            UPSTOX_V3_LTP_URL,
+            params={"instrument_key": instrument_key},
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data")
+            for entry in _extract_quote_entries(data, instrument_key):
+                cand = entry.get("last_price")
+                if is_valid_ltp(cand, ref=ref_ltp):
+                    return round(float(cand), 2)
+        elif resp.status_code in (401, 403, 429):
+            logger.warning("Upstox V3 LTP HTTP %s for %s", resp.status_code, instrument_key)
+    except Exception:
+        pass
+
+    # 2) Fallback to Upstox V3 OHLC (live_ohlc.close -> ohlc.close)
     try:
         resp = requests.get(
             UPSTOX_V3_OHLC_URL,
             params={"instrument_key": instrument_key, "interval": "1d"},
-            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=timeout,
         )
         if resp.status_code != 200:
+            if resp.status_code in (401, 403, 429):
+                logger.warning("Upstox V3 OHLC HTTP %s for %s", resp.status_code, instrument_key)
             return None
-        data = (resp.json() or {}).get("data") or {}
-        entry = data.get(instrument_key) or data.get(instrument_key.replace("|", ":"))
-        if not isinstance(entry, dict):
-            return None
-        live_ohlc = entry.get("live_ohlc") or {}
-        ohlc = entry.get("ohlc") or {}
-        for candidate in (
-            entry.get("last_price"),
-            live_ohlc.get("close"),
-            ohlc.get("close"),
-        ):
-            try:
-                val = float(candidate)
-                if val > 0.0:
-                    return val
-            except (TypeError, ValueError):
-                continue
+        data = (resp.json() or {}).get("data")
+        for entry in _extract_quote_entries(data, instrument_key):
+            live_ohlc = entry.get("live_ohlc") if isinstance(entry.get("live_ohlc"), dict) else {}
+            ohlc = entry.get("ohlc") if isinstance(entry.get("ohlc"), dict) else {}
+            for candidate in (
+                entry.get("last_price"),
+                live_ohlc.get("close"),
+                ohlc.get("close"),
+            ):
+                if is_valid_ltp(candidate, ref=ref_ltp):
+                    return round(float(candidate), 2)
         return None
     except Exception:
         return None
@@ -336,7 +386,7 @@ def _place_sandbox_order_v3(
 
 def _paper_fallback_premium(symbol: str, spot: float, proposal: Dict[str, Any]) -> float:
     prop_ltp = resolve_ltp(proposal)
-    if prop_ltp > 0.0:
+    if is_valid_ltp(prop_ltp) and prop_ltp < spot * 0.25:
         return round(prop_ltp, 2)
     ratio = {"NIFTY": 0.008, "BANKNIFTY": 0.010, "MIDCPNIFTY": 0.009, "SENSEX": 0.009}.get(symbol, 0.009)
     return round(max(25.0, min(spot * ratio, 900.0)), 2)
@@ -374,20 +424,23 @@ def _select_option_contract(
 
     best: Optional[Dict[str, Any]] = None
     best_score = -1e9
+    matched_count = 0
     for strike in candidate_strikes:
         strike_f = float(strike)
         matched = next(
             (c for c in contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
             None,
         )
+        if matched:
+            matched_count += 1
         inst_key = str((matched or {}).get("instrument_key") or f"PAPER|{symbol}|{int(strike)}|{side}")
         live_ltp = _fetch_live_option_ltp(inst_key, token) if matched else None
-        if live_ltp is None or live_ltp <= 0.0:
+        if not is_valid_ltp(live_ltp):
             if exec_mode != "PAPER":
                 continue
             live_ltp = _paper_fallback_premium(symbol, spot, proposal)
-        buy_charges = _calc_trade_charges(symbol, "BUY", live_ltp * lot)
-        if (live_ltp * lot + buy_charges["total"]) > cash_available:
+        buy_charges = _calc_trade_charges(symbol, "BUY", float(live_ltp) * lot)
+        if (float(live_ltp) * lot + buy_charges["total"]) > cash_available:
             continue
         delta, theta = _bs_greeks(spot, strike_f, max(dte, 1) / 365.0, iv, side)
         delta_fit = (1.0 if d_min <= abs(delta) <= d_max else 0.5) - abs(abs(delta) - float(cfg["target_delta"]))
@@ -399,7 +452,7 @@ def _select_option_contract(
                 "contract": f"{symbol} {exp_str} {int(strike)} {side}",
                 "strike": int(strike),
                 "expiry": exp_str,
-                "premium": round(live_ltp, 2),
+                "premium": round(float(live_ltp), 2),
                 "delta": delta,
                 "theta": theta,
                 "qty": lot,
@@ -407,7 +460,10 @@ def _select_option_contract(
                 "instrument_key": inst_key,
             }
     if not best:
-        logger.info("SKIP %s: no eligible contract with live LTP/cash/theta", symbol)
+        logger.info(
+            "SKIP %s: no eligible contract with live LTP/cash/theta (contracts=%d matched=%d spot=%.2f cash=%.2f exec_mode=%s)",
+            symbol, len(contracts), matched_count, spot, cash_available, exec_mode,
+        )
     return best
 
 
@@ -646,8 +702,9 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     for pos in state["open_positions"]:
         inst_key = str(pos.get("instrument_key") or "")
-        live_ltp = _fetch_live_option_ltp(inst_key, data_token) if not inst_key.startswith("PAPER|") else None
-        ltp = float(live_ltp or pos.get("last_ltp") or pos["entry_ltp"])
+        ref_ltp = float(pos.get("last_ltp") or pos["entry_ltp"])
+        live_ltp = _fetch_live_option_ltp(inst_key, data_token, ref_ltp=ref_ltp) if not inst_key.startswith("PAPER|") else None
+        ltp = float(live_ltp or ref_ltp)
         peak = max(float(pos.get("peak_ltp", pos["entry_ltp"])), ltp)
         pos["peak_ltp"] = peak
         pos["last_ltp"] = ltp
