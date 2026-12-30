@@ -867,6 +867,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
         cs = state["charges_summary"]
+        charges_abs = 0.0 if abs(float(cs["total"])) < 0.005 else float(cs["total"])
+        charges_str = f"-{charges_abs:.2f}" if charges_abs > 0 else "0.00"
         gross_total = round(float(state.get("gross_pnl", 0.0)) + unrealized, 2)
         net_total = round(float(state["pnl"]), 2)
         remaining_capital = round(float(state["starting_capital"]) + net_total, 2)
@@ -878,7 +880,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         if stage == "EOD":
             eod_summary_text = (
                 f"Trades={state['total_trades']}/{max_trades} | Plans={plan_summary_str} | "
-                f"GrossPnL=INR {gross_total:+.2f} | TotalCharges=INR {cs['total']:.2f} "
+                f"GrossPnL=INR {gross_total:+.2f} | TotalCharges=INR {charges_abs:.2f} "
                 f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
                 f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f}) | "
                 f"NetPnL=INR {net_total:+.2f} | CapLeft=INR {remaining_capital:,.2f}"
@@ -897,7 +899,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             "subtitle": (
                 f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | "
                 f"CapLeft: INR {remaining_capital:,.2f} | Trades: {state['total_trades']}/{max_trades} | "
-                f"Gross: {gross_total:+.2f} | Charges: -{cs['total']:.2f} | Net: {net_total:+.2f}"
+                f"Gross: {gross_total:+.2f} | Charges: {charges_str} | Net: {net_total:+.2f}"
             ),
             "exec_mode": exec_mode,
             "capital": state["starting_capital"],
@@ -909,7 +911,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         img_path = render_audit_card(str(card_path), card_payload)
         caption = (
             f"Royal Bot ({ts_full}, {exec_mode}/{market_status}) "
-            f"Gross={gross_total:+.2f} Charges=-{cs['total']:.2f} "
+            f"Gross={gross_total:+.2f} Charges={charges_str} "
             f"NetPnL={net_total:+.2f} CapLeft=INR {remaining_capital:,.2f}"
         )
         if eod_summary_text:
