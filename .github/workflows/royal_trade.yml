@@ -46,6 +46,8 @@ env:
   ROYAL_CAPITAL: ${{ vars.ROYAL_CAPITAL || '100000' }}
   ROYAL_MAX_DAILY_LOSS_PCT: ${{ vars.ROYAL_MAX_DAILY_LOSS_PCT || '50' }}
   ROYAL_MAX_TRADES: ${{ vars.ROYAL_MAX_TRADES || '15' }}
+  ROYAL_MAX_EXPOSURE_PCT: ${{ vars.ROYAL_MAX_EXPOSURE_PCT || '95' }}
+  ROYAL_PER_INDEX_MAX_PCT: ${{ vars.ROYAL_PER_INDEX_MAX_PCT || '35' }}
   ROYAL_PROPOSALS_PATH: state/royal_proposals.json
   ROYAL_STATE_PATH: state/royal_bot_state.json
   ROYAL_MORNING_CARD_PATH: artifacts/royal_morning_card.png
