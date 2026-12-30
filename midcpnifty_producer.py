@@ -24,7 +24,6 @@ BOT_STATE_PATH = Path(os.getenv(f"ROYAL_{SYMBOL}_STATE_PATH", f"/tmp/royal_bot_{
 
 
 def fetch_own_ohlc_chart(token: str, interval: str = "1d", timeout: int = 8) -> Dict[str, Any]:
-    """Fetches Upstox V3 OHLC strictly for MIDCPNIFTY (NSE_INDEX|NIFTY MID SELECT)."""
     if not token:
         return {"ok": False, "reason": "NO_TOKEN", "symbol": SYMBOL, "underlier_key": UNDERLIER_KEY}
     try:
@@ -54,8 +53,8 @@ def fetch_own_ohlc_chart(token: str, interval: str = "1d", timeout: int = 8) -> 
             "volume": float(live_ohlc.get("volume") or entry.get("volume") or 0.0),
             "timestamp": time.time(),
         }
-    except Exception as exc:
-        return {"ok": False, "reason": type(exc).__name__, "symbol": SYMBOL, "underlier_key": UNDERLIER_KEY}
+    except Exception:
+        return {"ok": False, "reason": "REQUEST_ERROR", "symbol": SYMBOL, "underlier_key": UNDERLIER_KEY}
 
 
 def build_proposal(
@@ -151,7 +150,7 @@ if __name__ == "__main__":
     prop = build_proposal(
         side=side,
         conv=72.0 if spot_val > 0.0 else 0.0,
-        ltp=0.0,  # bot.py fetches live option-contract LTP from Upstox V3
+        ltp=round(spot_val, 2),
         spot=spot_val,
         volume=float(warmup.get("volume_ratio") or 1.0),
         tf_trends=warmup.get("tf_trends") or {},
