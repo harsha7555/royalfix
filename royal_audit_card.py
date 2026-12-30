@@ -19,9 +19,7 @@ INDEX_META: Dict[str, Tuple[str, Tuple[int, int, int]]] = {
 def _now_ist_str(ts: Optional[str] = None) -> str:
     if ts:
         s = str(ts).strip()
-        if "IST" in s:
-            return s
-        return f"{s} IST"
+        return s if "IST" in s else f"{s} IST"
     return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
 
@@ -40,14 +38,12 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = (
         [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ]
         if bold
         else [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]
     )
     for path in candidates:
@@ -62,16 +58,14 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
 def _fit_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> str:
     if max_w <= 20:
         return ""
-    bbox = draw.textbbox((0, 0), text, font=font)
-    if (bbox[2] - bbox[0]) <= max_w:
+    if draw.textbbox((0, 0), text, font=font)[2] <= max_w:
         return text
     ell = "..."
     ell_w = draw.textbbox((0, 0), ell, font=font)[2]
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        w = draw.textbbox((0, 0), text[:mid], font=font)[2]
-        if w + ell_w <= max_w:
+        if draw.textbbox((0, 0), text[:mid], font=font)[2] + ell_w <= max_w:
             lo = mid
         else:
             hi = mid - 1
@@ -104,11 +98,7 @@ def _draw_metric_tile(
     draw.text((x0 + 16, y0 + 38), _fit_text(draw, value, f_val, (x1 - x0) - 32), fill=accent, font=f_val)
 
 
-def render_trade_card_png(
-    card: Dict[str, Any],
-    out_path: str,
-    kind: str = "ENTRY",
-) -> str:
+def render_trade_card_png(card: Dict[str, Any], out_path: str, kind: str = "ENTRY") -> str:
     W, H = 1200, 560
     is_exit = kind.upper() in ("EXIT", "SQUARED_OFF", "CLOSED")
     accent = (239, 68, 68) if is_exit else (16, 185, 129)
@@ -152,18 +142,14 @@ def render_trade_card_png(
         pnl = float(card.get("net_pnl", 0.0))
         pnl_color = (52, 211, 153) if pnl >= 0 else (248, 113, 113)
         headline = f"INR {pnl:+,.2f}"
-        plan_name = str(card.get("plan_name", "OPTION_A_A1"))
-        reason = str(card.get("reason", "EOD_OR_HOLIDAY"))
-        sub_left = f"{plan_name} | {reason}"
+        sub_left = f"{card.get('plan_name', 'OPTION_A_A1')} | {card.get('reason', 'EOD_OR_HOLIDAY')}"
         sub_right = f"Closed @ {_hhmmss_ist(card.get('close_time_ist'))}"
     else:
         title = f"TAKEN: {contract}"
         prem = float(card.get("entry_ltp", card.get("premium", 0.0)))
         headline = f"INR {prem:,.2f}"
         pnl_color = (52, 211, 153)
-        plan_name = str(card.get("plan_name", "OPTION_A_A1"))
-        role = str(card.get("bot_role", "INTRADAY"))
-        sub_left = f"OPTIONS BUY {side} | {plan_name} ({role})"
+        sub_left = f"OPTIONS BUY {side} | {card.get('plan_name', 'OPTION_A_A1')} ({card.get('bot_role', 'INTRADAY')})"
         sub_right = f"Taken @ {_hhmmss_ist(card.get('entry_time_ist'))}"
 
     hw = draw.textbbox((0, 0), headline, font=f_price)[2]
@@ -221,78 +207,63 @@ def render_trade_card_png(
     return out_path
 
 
-def render_eod_audit_card_png(
-    summary: Dict[str, Any],
-    executions: List[Dict[str, Any]],
-    out_path: str,
-) -> str:
-    rows = executions[-6:] if executions else []
+def render_audit_card(out_path: str, payload: Dict[str, Any]) -> str:
+    """Backward-compatible wrapper called by bot.py for audit/EOD/morning cards."""
+    executions = payload.get("executions") or []
+    rows = executions[-8:] if executions else []
     W = 1360
-    H = 320 + max(1, len(rows)) * 46 + 110
+    H = 300 + max(1, len(rows)) * 44 + 70
 
     img = Image.new("RGB", (W, H), (10, 15, 26))
     draw = ImageDraw.Draw(img)
-    draw.rectangle((0, 0, W, 8), fill=(59, 130, 246))
+    pnl = float(payload.get("pnl", 0.0))
+    accent = (16, 185, 129) if pnl >= 0 else (239, 68, 68)
+    draw.rectangle((0, 0, W, 8), fill=accent)
 
     f_h1 = _load_font(28, bold=True)
     f_sub = _load_font(15, bold=False)
     f_row = _load_font(15, bold=False)
     f_tag = _load_font(14, bold=True)
 
-    draw.text((32, 26), "ROYAL TRADE BOT — LIVE PAPER EOD AUDIT", fill=(248, 250, 252), font=f_h1)
-    meta = (
-        f"Mode={summary.get('mode', 'PAPER')} | Stage=EOD | "
-        f"Cash=INR {float(summary.get('cash', 0.0)):,.2f} | "
-        f"Trades={summary.get('trades', 0)}/{summary.get('max_trades', 15)} | "
-        f"Charges=INR {float(summary.get('total_charges', 0.0)):,.2f} | "
-        f"{_now_ist_str(summary.get('timestamp_ist'))}"
-    )
-    draw.text((32, 66), _fit_text(draw, meta, f_sub, W - 64), fill=(148, 163, 184), font=f_sub)
+    title = str(payload.get("title") or "ROYAL BOT REDDY — LIVE PAPER AUDIT")
+    subtitle = str(payload.get("subtitle") or "")
+    ts_str = _now_ist_str(payload.get("timestamp_ist"))
+
+    draw.text((32, 26), _fit_text(draw, title, f_h1, W - 360), fill=(248, 250, 252), font=f_h1)
+    tw = draw.textbbox((0, 0), ts_str, font=f_tag)[2] + 24
+    _draw_rounded_box(draw, (W - 32 - tw, 26, W - 32, 64), radius=10, fill=(17, 24, 39), outline=(51, 65, 85), width=1)
+    draw.text((W - 20 - tw, 37), ts_str, fill=(226, 232, 240), font=f_tag)
+
+    draw.text((32, 68), _fit_text(draw, subtitle, f_sub, W - 64), fill=(148, 163, 184), font=f_sub)
 
     kpis = [
-        ("CAPITAL", f"INR {float(summary.get('capital', 100000)):,.0f}", (248, 250, 252)),
-        ("NET PNL", f"INR {float(summary.get('net_pnl', 0.0)):+,.2f}", (52, 211, 153) if float(summary.get("net_pnl", 0.0)) >= 0 else (248, 113, 113)),
-        ("TRADES", f"{summary.get('trades', 0)}/{summary.get('max_trades', 15)}", (226, 232, 240)),
-        ("LOSS HALT", f"-INR {float(summary.get('loss_halt', 50000)):,.0f}", (251, 191, 36)),
+        ("CAPITAL", f"INR {float(payload.get('capital', 100000)):,.0f}", (248, 250, 252)),
+        ("NET PNL", f"INR {pnl:+,.2f}", (52, 211, 153) if pnl >= 0 else (248, 113, 113)),
+        ("TRADES", str(payload.get("trades", "0/15")), (226, 232, 240)),
+        ("LOSS HALT", f"-INR {float(payload.get('loss_halt_limit', 50000)):,.0f}", (251, 191, 36)),
     ]
     kw = (W - 64 - 3 * 16) // 4
     for i, (k, v, c) in enumerate(kpis):
         x0 = 32 + i * (kw + 16)
         _draw_metric_tile(draw, (x0, 106, x0 + kw, 192), k, v, c)
 
-    by_plan = summary.get("by_plan") or {}
-    plan_line = "Plans: " + (
-        " | ".join(f"{k}: {v.get('count', 0)} trades (PnL {v.get('pnl', 0.0):+.2f})" for k, v in by_plan.items())
-        if by_plan
-        else "No trades recorded"
-    )
-    _draw_rounded_box(draw, (32, 210, W - 32, 252), radius=8, fill=(17, 24, 39), outline=(38, 50, 72), width=1)
-    draw.text((46, 223), _fit_text(draw, plan_line, f_tag, W - 92), fill=(125, 211, 252), font=f_tag)
-
-    box_y0 = 270
-    box_y1 = H - 84
+    box_y0 = 212
+    box_y1 = H - 36
     _draw_rounded_box(draw, (32, box_y0, W - 32, box_y1), radius=10, fill=(17, 24, 39), outline=(38, 50, 72), width=1)
-    draw.text((50, box_y0 + 14), "RECENT EXECUTIONS (WITH PLAN ATTRIBUTION)", fill=(148, 163, 184), font=f_tag)
+    draw.text((50, box_y0 + 14), "EXECUTIONS & EOD SUMMARY", fill=(148, 163, 184), font=f_tag)
 
     y = box_y0 + 46
     for ex in rows:
-        status = str(ex.get("status", "PAPER_EXEC"))
-        plan = str(ex.get("plan_name", "OPTION_A_A1"))
-        detail = str(ex.get("summary", ""))
-        col = (52, 211, 153) if "EXEC" in status else (248, 113, 113)
-        line = f"[{status}] [{plan}] {detail}"
+        sym = str(ex.get("symbol", ""))
+        side = str(ex.get("side", ""))
+        status = str(ex.get("status", ""))
+        plan = str(ex.get("plan_name", ""))
+        detail = str(ex.get("detail", ""))
+        plan_tag = f"[{plan}] " if plan else ""
+        line = f"{sym} {side} [{status}] {plan_tag}{detail}".strip()
+        col = (253, 224, 71) if status == "SUMMARY" else ((52, 211, 153) if "EXEC" in status else (248, 113, 113))
         draw.text((50, y), _fit_text(draw, line, f_row, W - 100), fill=col, font=f_row)
-        y += 40
-
-    chg = summary.get("charges_breakdown") or {}
-    chg_line = (
-        f"EOD CHARGES SUMMARY | Brok={float(chg.get('brokerage', 0.0)):.2f} | "
-        f"STT={float(chg.get('stt', 0.0)):.2f} | Exch={float(chg.get('exchange', 0.0)):.2f} | "
-        f"Stamp={float(chg.get('stamp', 0.0)):.2f} | SEBI={float(chg.get('sebi', 0.0)):.2f} | "
-        f"GST={float(chg.get('gst', 0.0)):.2f} | Total={float(summary.get('total_charges', 0.0)):.2f}"
-    )
-    _draw_rounded_box(draw, (32, H - 68, W - 32, H - 24), radius=8, fill=(30, 41, 59), outline=(71, 85, 105), width=1)
-    draw.text((46, H - 55), _fit_text(draw, chg_line, f_tag, W - 92), fill=(253, 224, 71), font=f_tag)
+        y += 38
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     img.save(out_path, format="PNG")
