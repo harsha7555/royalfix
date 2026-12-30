@@ -77,7 +77,7 @@ def _frame(
     pill_items = [("THE ROYAL BOT REDDY", (19, 32, 54), (148, 163, 184))] + pills
     f_p = _load_font(13, bold=True)
     widths = [draw.textbbox((0, 0), t, font=f_p)[2] + 26 for t, _, _ in pill_items]
-    px = (w - (sum(widths) + 12 * (len(pill_items) - 1))) // 2
+    px = max(24, (w - (sum(widths) + 12 * (len(pill_items) - 1))) // 2)
     for (txt, bg, fg), bw in zip(pill_items, widths):
         draw.rounded_rectangle([px, 24, px + bw, 54], radius=8, fill=bg, outline=fg, width=1)
         draw.text((px + 13, 31), txt, fill=fg, font=f_p)
@@ -85,11 +85,11 @@ def _frame(
 
     f_t = _load_font(34, bold=True)
     tb = draw.textbbox((0, 0), title, font=f_t)
-    draw.text(((w - (tb[2] - tb[0])) // 2, 72), title, fill=(248, 250, 252), font=f_t)
+    draw.text((max(32, (w - (tb[2] - tb[0])) // 2), 72), title, fill=(248, 250, 252), font=f_t)
 
     f_s = _load_font(16, bold=False)
     sb = draw.textbbox((0, 0), subtitle, font=f_s)
-    draw.text(((w - (sb[2] - sb[0])) // 2, 114), subtitle, fill=(148, 163, 184), font=f_s)
+    draw.text((max(32, (w - (sb[2] - sb[0])) // 2), 114), subtitle, fill=(148, 163, 184), font=f_s)
 
     f_ft = _load_font(13, bold=False)
     draw.text((40, h - 34), "The Royal Bot Paper-Audit Engine  •  Monitored continuously", fill=(100, 116, 139), font=f_ft)
@@ -105,7 +105,7 @@ def send_good_morning_png(capital: float, max_trades: int, nse_status: str) -> s
         "GOOD MORNING",
         [
             ("NSE LIVE PAPER AUDIT", (16, 42, 38), (52, 211, 153)),
-            (f"{now.strftime('%H:%M:%S IST')}", (19, 32, 54), (203, 213, 225)),
+            (f"{now.strftime('%Y-%m-%d %H:%M:%S IST')}", (19, 32, 54), (203, 213, 225)),
             (f"SESSION: {nse_status}", (16, 54, 42), (52, 211, 153)),
         ],
         "GOOD MORNING — SESSION COMMENCEMENT BRIEF",
@@ -116,7 +116,7 @@ def send_good_morning_png(capital: float, max_trades: int, nse_status: str) -> s
 
     kpis = [
         ("SESSION CAPITAL", f"INR {capital:,.0f}", (56, 189, 248), (13, 35, 56)),
-        ("MAX EXPOSURE (80%)", f"INR {capital * 0.80:,.0f}", (192, 132, 252), (38, 22, 62)),
+        ("MAX EXPOSURE (95%)", f"INR {capital * 0.95:,.0f}", (192, 132, 252), (38, 22, 62)),
         ("MAX TRADES / DAY", f"{max_trades} Trades", (251, 191, 36), (56, 40, 14)),
         ("DAILY LOSS HALT (50%)", f"-INR {daily_loss_halt:,.0f}", (248, 113, 113), (58, 20, 28)),
     ]
@@ -129,7 +129,7 @@ def send_good_morning_png(capital: float, max_trades: int, nse_status: str) -> s
 
     out = str(CARD_DIR / "01_good_morning.png")
     img.save(out, format="PNG")
-    _send_telegram_photo(out, f"Good Morning! Royal Bot ready ({now.strftime('%d %b %Y %H:%M IST')}).")
+    _send_telegram_photo(out, f"Good Morning! Royal Bot ready ({now.strftime('%Y-%m-%d %H:%M:%S IST')}).")
     return out
 
 
@@ -173,7 +173,7 @@ def send_bots_readiness_png(bot_statuses: List[Dict[str, Any]], capital: float) 
     )
     out = str(CARD_DIR / "03_bots_readiness.png")
     img.save(out, format="PNG")
-    _send_telegram_photo(out, f"All 4 Bots Readiness Check — Capital INR {capital:,.0f}.")
+    _send_telegram_photo(out, f"All 4 Bots Readiness Check ({now.strftime('%H:%M:%S IST')}) — Capital INR {capital:,.0f}.")
     return out
 
 
@@ -181,35 +181,37 @@ def send_trade_entry_png(trade: Dict[str, Any]) -> str:
     now = datetime.now(IST)
     sym = str(trade.get("symbol") or "-")
     side = str(trade.get("side") or "-")
+    plan = str(trade.get("plan_name", "OPTION_A_A1"))
     img, draw, w, h = _frame(
         "TRADE EXECUTION",
         [("TRADE EXECUTION", (16, 54, 42), (52, 211, 153)), (now.strftime("%H:%M:%S IST"), (19, 32, 54), (203, 213, 225))],
-        f"TRADE OPENED — {sym} {side} | ROYAL BOT APPROVED",
-        f"Order ID: {trade.get('order_id', '-')}  •  {trade.get('plan_name', 'PLAN B')}",
+        f"TRADE OPENED — {sym} {side} | {plan}",
+        f"Order ID: {trade.get('order_id', '-')}  •  Plan: {plan}",
         "Notification #03/05",
         accent=(34, 197, 94) if side == "CE" else (248, 113, 113),
     )
     out = str(CARD_DIR / f"entry_{trade.get('order_id', int(time.time()))}.png")
     img.save(out, format="PNG")
-    _send_telegram_photo(out, f"Trade OPENED: {sym} {trade.get('contract')} @ {trade.get('entry_ltp')}")
+    _send_telegram_photo(out, f"Trade OPENED [{plan}]: {sym} {trade.get('contract')} @ {trade.get('entry_ltp')} ({now.strftime('%H:%M:%S IST')})")
     return out
 
 
 def send_trade_exit_png(trade: Dict[str, Any], candles: Optional[List[Dict[str, Any]]] = None) -> str:
     now = datetime.now(IST)
     net = float(trade.get("net_pnl", 0.0))
+    plan = str(trade.get("plan_name", "OPTION_A_A1"))
     accent = (34, 197, 94) if net >= 0 else (248, 113, 113)
     img, draw, w, h = _frame(
         "TRADE CLOSED",
         [("TRADE CLOSED", (16, 54, 42) if net >= 0 else (58, 20, 28), accent), (f"NET P&L: INR {net:+,.2f}", (19, 32, 54), accent)],
-        f"TRADE COMPLETED — {trade.get('contract', trade.get('symbol', '-'))}",
-        f"Exit: {now.strftime('%H:%M:%S IST')} | Reason: {trade.get('reason', 'Target Reached')}",
+        f"TRADE COMPLETED — {trade.get('contract', trade.get('symbol', '-'))} [{plan}]",
+        f"Exit: {now.strftime('%H:%M:%S IST')} | Plan: {plan} | Reason: {trade.get('reason', 'Target Reached')}",
         "Notification #04/05",
         accent=accent,
     )
     out = str(CARD_DIR / f"exit_{trade.get('order_id', int(time.time()))}.png")
     img.save(out, format="PNG")
-    _send_telegram_photo(out, f"Trade CLOSED: {trade.get('symbol')} | Net P&L: INR {net:+,.2f}")
+    _send_telegram_photo(out, f"Trade CLOSED [{plan}]: {trade.get('symbol')} | Net P&L: INR {net:+,.2f} ({now.strftime('%H:%M:%S IST')})")
     return out
 
 
@@ -221,18 +223,25 @@ def send_eod_summary_png(
     win_rate_pct: float = 0.0,
     ending_capital: float = 100000.0,
     per_bot_pnl: Optional[Dict[str, float]] = None,
+    per_plan_summary: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     now = datetime.now(IST)
     accent = (34, 197, 94) if total_pnl >= 0 else (248, 113, 113)
+    plan_txt = ""
+    if per_plan_summary:
+        plan_txt = " | Plans: " + ", ".join(
+            f"{k}={v.get('count', 0)} ({float(v.get('pnl', 0.0)):+.2f})"
+            for k, v in per_plan_summary.items()
+        )
     img, draw, w, h = _frame(
         "END OF DAY REPORT",
-        [("END OF DAY REPORT", (16, 54, 42) if total_pnl >= 0 else (58, 20, 28), accent), ("15:30:00 IST", (19, 32, 54), (203, 213, 225))],
+        [("END OF DAY REPORT", (16, 54, 42) if total_pnl >= 0 else (58, 20, 28), accent), (now.strftime("%H:%M:%S IST"), (19, 32, 54), (203, 213, 225))],
         "END OF DAY PERFORMANCE REPORT — SUMMARY",
-        f"Total Trades: {total_trades}/15 | Win Rate: {win_rate_pct:.1f}% | Fees: INR {total_fees:,.2f}",
+        f"Total Trades: {total_trades}/15 | Win Rate: {win_rate_pct:.1f}% | Fees: INR {total_fees:,.2f}{plan_txt}",
         "Notification #05/05",
         accent=accent,
     )
     out = str(CARD_DIR / "99_eod_summary.png")
     img.save(out, format="PNG")
-    _send_telegram_photo(out, f"EOD Summary ({now.strftime('%d %b %Y')}): {total_trades} trades, Final P&L INR {total_pnl:+,.2f}")
+    _send_telegram_photo(out, f"EOD Summary ({now.strftime('%Y-%m-%d %H:%M:%S IST')}): {total_trades} trades, Final P&L INR {total_pnl:+,.2f}{plan_txt}")
     return out
