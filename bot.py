@@ -512,6 +512,7 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
         "date": today,
         "starting_capital": capital_default,
         "cash": capital_default,
+        "gross_pnl": 0.0,
         "realized_pnl": 0.0,
         "unrealized_pnl": 0.0,
         "pnl": 0.0,
@@ -745,10 +746,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
             _accumulate_charges(state["charges_summary"], sell_charges)
             exit_metrics = compute_eod_exit_metrics(pos, live_ltp, sell_charges["total"])
+            gross_trade_pnl = float(exit_metrics["gross_pnl"])
             net = float(exit_metrics["net_pnl"])
             state["cash"] = float(state["cash"]) + sell_turnover - sell_charges["total"]
             state["fees_paid"] = float(state["charges_summary"]["total"])
-            state["realized_pnl"] = float(state["realized_pnl"]) + net
+            state["gross_pnl"] = round(float(state.get("gross_pnl", 0.0)) + gross_trade_pnl, 2)
+            state["realized_pnl"] = round(float(state["realized_pnl"]) + net, 2)
             reason_suffix = f" {exit_reason}" if exit_reason else ""
             state["executions"].append({
                 "symbol": pos["symbol"],
@@ -829,6 +832,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             _accumulate_charges(state["charges_summary"], buy_charges)
             state["cash"] = float(state["cash"]) - notional - buy_charges["total"]
             state["fees_paid"] = float(state["charges_summary"]["total"])
+            state["realized_pnl"] = round(float(state["realized_pnl"]) - buy_charges["total"], 2)
             state["total_trades"] += 1
             executed_this_tick += 1
             current_exposure += notional
@@ -856,13 +860,17 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "use_plan_b_exits": choice.use_plan_b_exits, "trail_pct": base_trail, "order_id": order_id,
             })
 
-    state["unrealized_pnl"] = unrealized
-    state["pnl"] = float(state["realized_pnl"]) + unrealized
+    state["unrealized_pnl"] = round(unrealized, 2)
+    state["pnl"] = round(float(state["realized_pnl"]) + unrealized, 2)
     state["fees_paid"] = float(state["charges_summary"]["total"])
     state["executions"] = state["executions"][-20:]
 
     if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
         cs = state["charges_summary"]
+        gross_total = round(float(state.get("gross_pnl", 0.0)) + unrealized, 2)
+        net_total = round(float(state["pnl"]), 2)
+        remaining_capital = round(float(state["starting_capital"]) + net_total, 2)
+
         plan_breakdown = _build_plan_breakdown(state["executions"])
         plan_summary_str = " | ".join(f"{k}:{v['count']}({v['pnl']:+.2f})" for k, v in plan_breakdown.items()) or "NONE"
         executions_for_card = list(reversed(state["executions"]))
@@ -870,8 +878,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         if stage == "EOD":
             eod_summary_text = (
                 f"Trades={state['total_trades']}/{max_trades} | Plans={plan_summary_str} | "
-                f"TotalCharges=INR {cs['total']:.2f} (Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, "
-                f"Exch={cs['exchange_txn']:.2f}, Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f})"
+                f"GrossPnL=INR {gross_total:+.2f} | TotalCharges=INR {cs['total']:.2f} "
+                f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
+                f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f}) | "
+                f"NetPnL=INR {net_total:+.2f} | CapLeft=INR {remaining_capital:,.2f}"
             )
             executions_for_card.append({
                 "symbol": "EOD",
@@ -886,18 +896,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             "timestamp_ist": ts_full,
             "subtitle": (
                 f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | "
-                f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
-                f"Charges: INR {cs['total']:.2f}"
+                f"CapLeft: INR {remaining_capital:,.2f} | Trades: {state['total_trades']}/{max_trades} | "
+                f"Gross: {gross_total:+.2f} | Charges: -{cs['total']:.2f} | Net: {net_total:+.2f}"
             ),
             "exec_mode": exec_mode,
             "capital": state["starting_capital"],
-            "pnl": state["pnl"],
+            "pnl": net_total,
             "trades": f"{state['total_trades']}/{max_trades}",
             "loss_halt_limit": effective_max_loss,
             "executions": executions_for_card,
         }
         img_path = render_audit_card(str(card_path), card_payload)
-        caption = f"Royal Bot ({ts_full}, {exec_mode}/{market_status}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
+        caption = (
+            f"Royal Bot ({ts_full}, {exec_mode}/{market_status}) "
+            f"Gross={gross_total:+.2f} Charges=-{cs['total']:.2f} "
+            f"NetPnL={net_total:+.2f} CapLeft=INR {remaining_capital:,.2f}"
+        )
         if eod_summary_text:
             caption = f"{caption} | {eod_summary_text}"
         if force_card or _should_send_card(state, caption, img_path):
