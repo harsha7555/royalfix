@@ -250,6 +250,43 @@ def _bs_greeks(spot: float, strike: float, t_years: float, iv: float, side: str)
     return round(_norm_cdf(d1), 2), round((-(spot * pdf * vol) / (2.0 * math.sqrt(t)) - r * strike * math.exp(-r * t) * _norm_cdf(d2)) / 365.0, 2)
 
 
+def _parse_expiry_date(raw_expiry: Any) -> Optional[date]:
+    if not raw_expiry:
+        return None
+    s = str(raw_expiry).strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d%b%y", "%d%b%Y"):
+        try:
+            return datetime.strptime(s[:10] if fmt == "%Y-%m-%d" else s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _pick_active_expiry(
+    contracts: List[Dict[str, Any]],
+    today: date,
+    allow_same_day: bool = True,
+    preference: str = "NEAREST",
+) -> Tuple[Optional[date], Optional[str]]:
+    exp_dates = sorted({
+        d for c in contracts
+        if isinstance(c, dict)
+        for d in (_parse_expiry_date(c.get("expiry")),)
+        if d is not None and (d >= today if allow_same_day else d > today)
+    })
+    if not exp_dates:
+        return None, None
+    pref = (preference or "NEAREST").strip().upper()
+    if pref == "NEXT" and len(exp_dates) > 1:
+        chosen = exp_dates[1]
+    elif pref == "MONTHLY":
+        monthly = [d for d in exp_dates if (date.fromordinal(d.toordinal() + 7).month != d.month)]
+        chosen = monthly[0] if monthly else exp_dates[-1]
+    else:
+        chosen = exp_dates[0]
+    return chosen, chosen.strftime("%Y-%m-%d")
+
+
 def _next_expiry_str(symbol: str, today: date) -> Tuple[str, int]:
     offset = ((3 if symbol == "SENSEX" else 1) - today.weekday()) % 7
     exp_date = date.fromordinal(today.toordinal() + offset)
@@ -432,7 +469,20 @@ def _select_option_contract(
         candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
 
     contracts = _fetch_upstox_contracts(symbol, token)
-    expiry_label, dte = _next_expiry_str(symbol, now_ist.date())
+    today = now_ist.date()
+    # Hardcoded expiry rule (no os.getenv toggles): nearest active contract, same-day allowed
+    allow_same_day = True
+    expiry_pref = "NEAREST"
+    chosen_date, chosen_iso = _pick_active_expiry(contracts, today, allow_same_day=allow_same_day, preference=expiry_pref)
+
+    if chosen_date is not None:
+        expiry_label = chosen_date.strftime("%d%b%y").upper()
+        dte = max((chosen_date - today).days, 0)
+        expiry_contracts = [c for c in contracts if _parse_expiry_date(c.get("expiry")) == chosen_date]
+    else:
+        expiry_label, dte = _next_expiry_str(symbol, today)
+        expiry_contracts = contracts
+
     iv = float(proposal.get("iv") or 0.18)
     d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
 
@@ -442,7 +492,7 @@ def _select_option_contract(
     for strike in candidate_strikes:
         strike_f = float(strike)
         matched = next(
-            (c for c in contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
+            (c for c in expiry_contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
             None,
         )
         if matched:
@@ -461,7 +511,9 @@ def _select_option_contract(
         score = delta_fit - abs(min(theta, 0.0)) * 0.02
         if score > best_score:
             best_score = score
-            exp_str = str((matched or {}).get("expiry") or expiry_label)
+            raw_exp = (matched or {}).get("expiry")
+            parsed_exp = _parse_expiry_date(raw_exp)
+            exp_str = parsed_exp.strftime("%d%b%y").upper() if parsed_exp else (chosen_iso or expiry_label)
             best = {
                 "contract": f"{symbol} {exp_str} {int(strike)} {side}",
                 "strike": int(strike),
@@ -476,8 +528,8 @@ def _select_option_contract(
             }
     if not best:
         logger.info(
-            "SKIP %s: no eligible contract with live LTP/cash/theta (contracts=%d matched=%d spot=%.2f cash=%.2f exec_mode=%s)",
-            symbol, len(contracts), matched_count, spot, cash_available, exec_mode,
+            "SKIP %s: no eligible contract with live LTP/cash/theta (contracts=%d exp=%s matched=%d spot=%.2f cash=%.2f exec_mode=%s)",
+            symbol, len(contracts), chosen_iso or expiry_label, matched_count, spot, cash_available, exec_mode,
         )
     return best
 
