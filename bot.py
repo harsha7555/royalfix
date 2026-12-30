@@ -36,7 +36,8 @@ IST = ZoneInfo("Asia/Kolkata")
 TRAILING_STOP_PCT = float(os.getenv("ROYAL_TRAILING_STOP_PCT", "1.5"))
 LONG_RUN_TRAILING_STOP_PCT = float(os.getenv("ROYAL_LONG_RUN_TRAIL_PCT", "3.5"))
 DAILY_MAX_LOSS = float(os.getenv("ROYAL_DAILY_MAX_LOSS", "0"))
-MAX_EXPOSURE_PCT = float(os.getenv("ROYAL_MAX_EXPOSURE_PCT", "80.0"))
+MAX_EXPOSURE_PCT = float(os.getenv("ROYAL_MAX_EXPOSURE_PCT", "95.0"))
+PER_INDEX_MAX_PCT = float(os.getenv("ROYAL_PER_INDEX_MAX_PCT", "35.0"))
 COOLDOWN_SEC = int(os.getenv("ROYAL_SYMBOL_COOLDOWN_SEC", "900"))
 MAX_PROPOSAL_AGE_SEC = int(os.getenv("ROYAL_MAX_PROPOSAL_AGE_SEC", "300"))
 FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
@@ -279,24 +280,24 @@ def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
 def _extract_quote_entries(data: Any, instrument_key: str) -> List[Dict[str, Any]]:
     if not isinstance(data, dict):
         return []
-    entries: List[Dict[str, Any]] = []
+    entries = [v for v in data.values() if isinstance(v, dict)]
+    exact = [e for e in entries if e.get("instrument_token") == instrument_key]
+    if exact:
+        return exact
+    keyed: List[Dict[str, Any]] = []
     for key in (instrument_key, instrument_key.replace("|", ":")):
         item = data.get(key)
         if isinstance(item, dict):
-            entries.append(item)
-    if not entries:
-        for item in data.values():
-            if isinstance(item, dict):
-                entries.append(item)
-    return entries
+            keyed.append(item)
+    return keyed or entries
 
 
-def _fetch_live_option_ltp(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Optional[float]:
+def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Tuple[Optional[float], int, str]:
     if not token or not instrument_key:
-        return None
+        logger.warning("LTP_MISS %s (missing token or instrument_key)", instrument_key)
+        return None, 0, "MISSING"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
 
-    # 1) Try Upstox V3 LTP endpoint first
     try:
         resp = requests.get(
             UPSTOX_V3_LTP_URL,
@@ -307,15 +308,17 @@ def _fetch_live_option_ltp(instrument_key: str, token: str, ref_ltp: Optional[fl
         if resp.status_code == 200:
             data = (resp.json() or {}).get("data")
             for entry in _extract_quote_entries(data, instrument_key):
-                cand = entry.get("last_price")
-                if is_valid_ltp(cand, ref=ref_ltp):
-                    return round(float(cand), 2)
+                vol = int(float(entry.get("volume") or 0))
+                for cand in (entry.get("last_price"), entry.get("cp")):
+                    if is_valid_ltp(cand, ref=ref_ltp):
+                        ltp = round(float(cand), 2)
+                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_LTP", instrument_key, ltp, vol)
+                        return ltp, vol, "V3_LTP"
         elif resp.status_code in (401, 403, 429):
             logger.warning("Upstox V3 LTP HTTP %s for %s", resp.status_code, instrument_key)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("V3 LTP err for %s: %s", instrument_key, exc)
 
-    # 2) Fallback to Upstox V3 OHLC (live_ohlc.close -> ohlc.close)
     try:
         resp = requests.get(
             UPSTOX_V3_OHLC_URL,
@@ -323,24 +326,35 @@ def _fetch_live_option_ltp(instrument_key: str, token: str, ref_ltp: Optional[fl
             headers=headers,
             timeout=timeout,
         )
-        if resp.status_code != 200:
-            if resp.status_code in (401, 403, 429):
-                logger.warning("Upstox V3 OHLC HTTP %s for %s", resp.status_code, instrument_key)
-            return None
-        data = (resp.json() or {}).get("data")
-        for entry in _extract_quote_entries(data, instrument_key):
-            live_ohlc = entry.get("live_ohlc") if isinstance(entry.get("live_ohlc"), dict) else {}
-            ohlc = entry.get("ohlc") if isinstance(entry.get("ohlc"), dict) else {}
-            for candidate in (
-                entry.get("last_price"),
-                live_ohlc.get("close"),
-                ohlc.get("close"),
-            ):
-                if is_valid_ltp(candidate, ref=ref_ltp):
-                    return round(float(candidate), 2)
-        return None
-    except Exception:
-        return None
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data")
+            for entry in _extract_quote_entries(data, instrument_key):
+                live_ohlc = entry.get("live_ohlc") if isinstance(entry.get("live_ohlc"), dict) else {}
+                prev_ohlc = entry.get("prev_ohlc") if isinstance(entry.get("prev_ohlc"), dict) else {}
+                ohlc = entry.get("ohlc") if isinstance(entry.get("ohlc"), dict) else {}
+                vol = int(float(entry.get("volume") or live_ohlc.get("volume") or 0))
+                for candidate in (
+                    entry.get("last_price"),
+                    live_ohlc.get("close"),
+                    prev_ohlc.get("close"),
+                    ohlc.get("close"),
+                ):
+                    if is_valid_ltp(candidate, ref=ref_ltp):
+                        ltp = round(float(candidate), 2)
+                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_OHLC", instrument_key, ltp, vol)
+                        return ltp, vol, "V3_OHLC"
+        elif resp.status_code in (401, 403, 429):
+            logger.warning("Upstox V3 OHLC HTTP %s for %s", resp.status_code, instrument_key)
+    except Exception as exc:
+        logger.warning("V3 OHLC err for %s: %s", instrument_key, exc)
+
+    logger.warning("LTP_MISS %s (both V3 LTP & OHLC returned no valid price)", instrument_key)
+    return None, 0, "MISS"
+
+
+def _fetch_live_option_ltp(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Optional[float]:
+    ltp, _, _ = _fetch_option_quote_v3(instrument_key, token, ref_ltp=ref_ltp, timeout=timeout)
+    return ltp
 
 
 def _place_sandbox_order_v3(
@@ -434,7 +448,7 @@ def _select_option_contract(
         if matched:
             matched_count += 1
         inst_key = str((matched or {}).get("instrument_key") or f"PAPER|{symbol}|{int(strike)}|{side}")
-        live_ltp = _fetch_live_option_ltp(inst_key, token) if matched else None
+        live_ltp, opt_vol, _ = _fetch_option_quote_v3(inst_key, token) if matched else (None, 0, "NO_MATCH")
         if not is_valid_ltp(live_ltp):
             if exec_mode != "PAPER":
                 continue
@@ -453,6 +467,7 @@ def _select_option_contract(
                 "strike": int(strike),
                 "expiry": exp_str,
                 "premium": round(float(live_ltp), 2),
+                "volume": opt_vol,
                 "delta": delta,
                 "theta": theta,
                 "qty": lot,
@@ -584,10 +599,22 @@ def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, cap
             logger.warning("TG sendPhoto failed for %s: %s", cid, exc)
 
 
+def _build_plan_breakdown(executions: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    by_plan: Dict[str, Dict[str, Any]] = {}
+    for ex in executions:
+        plan = str(ex.get("plan_name") or "OPTION_A_A1")
+        bucket = by_plan.setdefault(plan, {"count": 0, "pnl": 0.0})
+        if str(ex.get("status", "")).upper() in ("PAPER_EXEC", "SANDBOX_EXEC", "SQUARED_OFF", "PLAN_B_EXIT", "PAPER_EXIT"):
+            bucket["count"] += 1
+        bucket["pnl"] = round(bucket["pnl"] + float(ex.get("net_pnl", 0.0)), 2)
+    return by_plan
+
+
 def _render_morning_png(morning_card_path: Path, exec_mode: str, brief: Dict[str, Any], cal_reason: str) -> str:
     payload = {
         "title": "GOOD MORNING — ROYAL BOT BRIEF",
         "subtitle": f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f} | NSE={cal_reason}",
+        "timestamp_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         "exec_mode": exec_mode,
         "capital": brief["allocated_capital"],
         "pnl": 0.0,
@@ -596,27 +623,7 @@ def _render_morning_png(morning_card_path: Path, exec_mode: str, brief: Dict[str
         "executions": [{"symbol": "NSE", "side": "NEWS", "status": "BRIEF", "order_id": "", "detail": h} for h in brief["nse_headlines"]]
         + [{"symbol": "MC", "side": "NEWS", "status": "BRIEF", "order_id": "", "detail": h} for h in brief["moneycontrol_headlines"]],
     }
-    try:
-        return render_audit_card(str(morning_card_path), payload)
-    except Exception:
-        from PIL import Image, ImageDraw
-        img = Image.new("RGB", (1280, 720), (15, 23, 42))
-        draw = ImageDraw.Draw(img)
-        lines = [
-            f"Good morning | NSE={cal_reason}",
-            f"Allocated: INR {brief['allocated_capital']:,.0f} | Available: INR {brief['available_cash']:,.0f}",
-            "NSE:",
-            *[f"- {h}" for h in brief["nse_headlines"]],
-            "MONEYCONTROL:",
-            *[f"- {h}" for h in brief["moneycontrol_headlines"]],
-        ]
-        y = 32
-        for line in lines:
-            draw.text((36, y), line[:110], fill=(241, 245, 249))
-            y += 38
-        morning_card_path.parent.mkdir(parents=True, exist_ok=True)
-        img.save(morning_card_path, format="PNG")
-        return str(morning_card_path)
+    return render_audit_card(str(morning_card_path), payload)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -680,7 +687,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if stage in ("MORNING", "BRIEF") and state.get("morning_brief_sent_date") != today_str:
         brief = get_morning_brief_payload(float(state["starting_capital"]), float(state["cash"]))
         morning_img = _render_morning_png(morning_card_path, exec_mode, brief, market_status)
-        morning_caption = f"Good morning | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}"
+        morning_caption = f"Good morning ({now.strftime('%Y-%m-%d %H:%M:%S IST')}) | Alloc=INR {brief['allocated_capital']:,.0f} Avail=INR {brief['available_cash']:,.0f}"
         if _should_send_card(state, morning_caption, morning_img):
             _send_telegram_photo(tg_token, tg_targets, morning_img, morning_caption)
         state["morning_brief_sent_date"] = today_str
@@ -709,6 +716,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         pos["peak_ltp"] = peak
         pos["last_ltp"] = ltp
         use_plan_b_exits = bool(pos.get("use_plan_b_exits", False))
+        plan_name = str(pos.get("plan_name") or "OPTION_A_A1")
         should_exit = False
         exit_status = "PAPER_EXIT"
         exit_reason = ""
@@ -746,6 +754,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "symbol": pos["symbol"],
                 "side": pos["side"],
                 "status": exit_status,
+                "plan_name": plan_name,
+                "net_pnl": net,
                 "order_id": pos["order_id"],
                 "detail": (
                     f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix} "
@@ -774,6 +784,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     open_symbols = {str(p["symbol"]).upper() for p in state["open_positions"]}
     current_exposure = sum(float(p["entry_ltp"]) * int(p["qty"]) for p in state["open_positions"])
     max_exposure = float(state["starting_capital"]) * (MAX_EXPOSURE_PCT / 100.0)
+    max_per_index_exposure = float(state["starting_capital"]) * (PER_INDEX_MAX_PCT / 100.0)
 
     if can_enter:
         for p in valid_selected:
@@ -804,8 +815,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             qty, prem = int(cinfo["qty"]), float(cinfo["premium"])
             notional = qty * prem
             buy_charges = _calc_trade_charges(sym, "BUY", notional)
-            if (current_exposure + notional) > max_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
-                logger.info("SKIP %s exposure/cash limit", sym)
+            sym_exposure = sum(float(x["entry_ltp"]) * int(x["qty"]) for x in state["open_positions"] if str(x.get("symbol", "")).upper() == sym)
+            if (current_exposure + notional) > max_exposure or (sym_exposure + notional) > max_per_index_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
+                logger.info("SKIP %s exposure/cash limit (tot=%.0f/%.0f sym=%.0f/%.0f cash=%.0f)", sym, current_exposure + notional, max_exposure, sym_exposure + notional, max_per_index_exposure, float(state["cash"]))
                 continue
             order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
             status = "PAPER_EXEC"
@@ -826,9 +838,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "symbol": sym,
                 "side": choice.side,
                 "status": status,
+                "plan_name": choice.plan_name,
+                "net_pnl": 0.0,
                 "order_id": order_id,
                 "detail": (
-                    f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}] "
+                    f"{cinfo['contract']} qty={qty} @{prem:.2f} vol={cinfo.get('volume', 0)} [{choice.plan_name}] "
                     f"fee=INR {buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
                     f"exch={buy_charges['exchange_txn']:.2f} stamp={buy_charges['stamp_duty']:.2f} "
                     f"sebi={buy_charges['sebi_ipft']:.2f} gst={buy_charges['gst']:.2f})"
@@ -849,23 +863,27 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
         cs = state["charges_summary"]
+        plan_breakdown = _build_plan_breakdown(state["executions"])
+        plan_summary_str = " | ".join(f"{k}:{v['count']}({v['pnl']:+.2f})" for k, v in plan_breakdown.items()) or "NONE"
         executions_for_card = list(reversed(state["executions"]))
         eod_summary_text = ""
         if stage == "EOD":
             eod_summary_text = (
-                f"Trades={state['total_trades']}/{max_trades} | TotalCharges=INR {cs['total']:.2f} "
-                f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
-                f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f})"
+                f"Trades={state['total_trades']}/{max_trades} | Plans={plan_summary_str} | "
+                f"TotalCharges=INR {cs['total']:.2f} (Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, "
+                f"Exch={cs['exchange_txn']:.2f}, Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f})"
             )
             executions_for_card.append({
                 "symbol": "EOD",
-                "side": "CHARGES",
+                "side": "PLANS/CHARGES",
                 "status": "SUMMARY",
                 "order_id": "",
                 "detail": eod_summary_text,
             })
+        ts_full = now.strftime("%Y-%m-%d %H:%M:%S IST")
         card_payload = {
             "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
+            "timestamp_ist": ts_full,
             "subtitle": (
                 f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | "
                 f"Cash: INR {state['cash']:,.0f} | Trades: {state['total_trades']}/{max_trades} | "
@@ -879,7 +897,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             "executions": executions_for_card,
         }
         img_path = render_audit_card(str(card_path), card_payload)
-        caption = f"Royal Bot ({now.strftime('%H:%M IST')}, {exec_mode}/{market_status}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
+        caption = f"Royal Bot ({ts_full}, {exec_mode}/{market_status}) PnL={state['pnl']:+.0f} Charges={cs['total']:.2f}"
         if eod_summary_text:
             caption = f"{caption} | {eod_summary_text}"
         if force_card or _should_send_card(state, caption, img_path):
