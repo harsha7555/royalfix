@@ -357,6 +357,7 @@ def _extract_quote_entries(data: Any, instrument_key: str) -> List[Dict[str, Any
 
 def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Tuple[Optional[float], int, str]:
     if not token or not instrument_key:
+        logger.warning("LTP_MISS %s reason=MISSING_TOKEN_OR_KEY", instrument_key)
         return None, 0, "MISSING"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
@@ -372,7 +373,9 @@ def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[fl
                 vol = int(float(entry.get("volume") or 0))
                 for cand in (entry.get("last_price"), entry.get("cp"), entry.get("ctsVwap")):
                     if is_valid_ltp(cand, ref=ref_ltp):
-                        return round(float(cand), 2), vol, "V3_LTP"
+                        ltp = round(float(cand), 2)
+                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_LTP", instrument_key, ltp, vol)
+                        return ltp, vol, "V3_LTP"
     except Exception as exc:
         logger.warning("V3 LTP err for %s: %s", instrument_key, exc)
 
@@ -398,10 +401,13 @@ def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[fl
                     ohlc.get("close"),
                 ):
                     if is_valid_ltp(candidate, ref=ref_ltp):
-                        return round(float(candidate), 2), vol, "V3_OHLC"
+                        ltp = round(float(candidate), 2)
+                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_OHLC", instrument_key, ltp, vol)
+                        return ltp, vol, "V3_OHLC"
     except Exception as exc:
         logger.warning("V3 OHLC err for %s: %s", instrument_key, exc)
 
+    logger.warning("LTP_MISS %s reason=NO_VALID_V3_QUOTE", instrument_key)
     return None, 0, "MISS"
 
 
