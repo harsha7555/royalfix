@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import time
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,16 +43,24 @@ COOLDOWN_SEC = int(os.getenv("ROYAL_SYMBOL_COOLDOWN_SEC", "900"))
 MAX_PROPOSAL_AGE_SEC = int(os.getenv("ROYAL_MAX_PROPOSAL_AGE_SEC", "300"))
 FEE_PER_ORDER = float(os.getenv("ROYAL_FEE_PER_ORDER", "20.0"))
 
+UPSTOX_PROFILE_URL = "https://api.upstox.com/v2/user/profile"
 UPSTOX_OPTION_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
 UPSTOX_V3_LTP_URL = "https://api.upstox.com/v3/market-quote/ltp"
 UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
 UPSTOX_SANDBOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
 
-NSE_HOLIDAYS_2026 = {
-    "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
-    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28",
-    "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
-    "2026-11-10", "2026-11-24", "2026-12-25",
+# Official NSE/BSE 2027 equity & F&O weekday trading holidays (Muhurat Trading 2027-10-29 handled separately)
+NSE_HOLIDAYS_2027 = {
+    "2027-01-26",
+    "2027-03-10",
+    "2027-03-22",
+    "2027-03-26",
+    "2027-04-14",
+    "2027-04-15",
+    "2027-04-19",
+    "2027-05-17",
+    "2027-06-16",
+    "2027-10-29",
 }
 
 INDEX_CONFIG: Dict[str, Dict[str, Any]] = {
@@ -69,6 +78,8 @@ MONEYNESS_DELTA_BOUNDS: Dict[str, Tuple[float, float]] = {
     "SLIGHT_OTM": (0.30, 0.45),
     "OTM": (0.18, 0.35),
 }
+
+_CONTRACT_SESSION_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s IST %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("ROYAL_BOT_REDDY")
@@ -134,7 +145,7 @@ def _is_nse_trading_day(now_ist: datetime) -> Tuple[bool, str]:
     if now_ist.weekday() >= 5:
         return False, "WEEKEND"
     iso = now_ist.strftime("%Y-%m-%d")
-    holidays = set(NSE_HOLIDAYS_2026)
+    holidays = set(NSE_HOLIDAYS_2027)
     extra = (os.getenv("NSE_EXTRA_HOLIDAYS") or "").strip()
     if extra:
         holidays.update(d.strip() for d in extra.split(",") if d.strip())
@@ -167,6 +178,7 @@ def resolve_ltp(payload: Dict[str, Any]) -> float:
     for candidate in (
         snap.get("ltp"),
         payload.get("ltp"),
+        snap.get("ctsVwap"),
         snap.get("close"),
         payload.get("close"),
         payload.get("spot"),
@@ -187,34 +199,9 @@ def normalize_market_payload(payload: Dict[str, Any], fii_dump_days: int = 0) ->
         if not is_valid_ltp(snap.get("ltp")):
             snap["ltp"] = ltp
     item["ohlc_snapshot"] = snap
-
-    live_ohlc = item.get("live_ohlc") if isinstance(item.get("live_ohlc"), dict) else {}
-    base_ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
-
-    vol_val = None
-    vol_source = "INDEX_NA"
-    for candidate, src in (
-        (live_ohlc.get("volume"), "UPSTOX_V3_LIVE"),
-        (snap.get("volume"), "UPSTOX_V3"),
-        (base_ohlc.get("volume"), "UPSTOX_V3_OHLC"),
-    ):
-        try:
-            v = float(candidate)
-            if math.isfinite(v) and v > 0.0:
-                vol_val = v
-                vol_source = src
-                break
-        except (TypeError, ValueError):
-            continue
-
-    item["volume_source"] = vol_source
-    if vol_val is None:
-        if item.get("volume_ratio") in (None, 0, 0.0):
-            item["volume_ratio"] = 1.0
-    else:
-        item["volume"] = vol_val
-
-    item.setdefault("fii_consecutive_dump_days", fii_dump_days)
+    item["fii_consecutive_dump_days"] = fii_dump_days
+    if item.get("volume_ratio") in (None, 0, 0.0):
+        item["volume_ratio"] = 1.0
     return item
 
 
@@ -293,8 +280,45 @@ def _next_expiry_str(symbol: str, today: date) -> Tuple[str, int]:
     return exp_date.strftime("%d%b%y").upper(), max((exp_date - today).days, 0)
 
 
+def _check_upstox_auth(token: str, tg_token: str = "", tg_targets: Optional[List[str]] = None) -> bool:
+    if not token:
+        logger.warning("UPSTOX_AUTH_MISSING: no access token provided")
+        return False
+    try:
+        resp = requests.get(
+            UPSTOX_PROFILE_URL,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=6,
+        )
+        if resp.status_code in (401, 403):
+            logger.error("UPSTOX_AUTH_FAILED HTTP %s", resp.status_code)
+            if tg_token and tg_targets:
+                msg = f"Royal Bot Auth Alert: Upstox token rejected (HTTP {resp.status_code}) at {datetime.now(IST).strftime('%H:%M:%S IST')}"
+                for cid in tg_targets:
+                    try:
+                        requests.post(
+                            f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                            data={"chat_id": cid, "text": msg},
+                            timeout=10,
+                        )
+                    except Exception:
+                        pass
+            return False
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            uid = data.get("user_id") or data.get("user_name") or "OK"
+            logger.info("UPSTOX_AUTH_OK user_id=%s", uid)
+        return True
+    except Exception as exc:
+        logger.warning("UPSTOX_AUTH_CHECK_ERR: %s", exc)
+        return True
+
+
 def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
-    cfg = INDEX_CONFIG.get(symbol)
+    cache_key = symbol.upper()
+    if cache_key in _CONTRACT_SESSION_CACHE:
+        return _CONTRACT_SESSION_CACHE[cache_key]
+    cfg = INDEX_CONFIG.get(cache_key)
     if not token or not cfg:
         return []
     try:
@@ -308,7 +332,9 @@ def _fetch_upstox_contracts(symbol: str, token: str) -> List[Dict[str, Any]]:
             logger.warning("Option contracts HTTP %s for %s", resp.status_code, symbol)
             return []
         data = (resp.json() or {}).get("data") or []
-        return data if isinstance(data, list) else []
+        parsed = data if isinstance(data, list) else []
+        _CONTRACT_SESSION_CACHE[cache_key] = parsed
+        return parsed
     except Exception as exc:
         logger.warning("Option contracts error for %s: %s", symbol, exc)
         return []
@@ -331,10 +357,8 @@ def _extract_quote_entries(data: Any, instrument_key: str) -> List[Dict[str, Any
 
 def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[float] = None, timeout: int = 6) -> Tuple[Optional[float], int, str]:
     if not token or not instrument_key:
-        logger.warning("LTP_MISS %s (missing token or instrument_key)", instrument_key)
         return None, 0, "MISSING"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-
     try:
         resp = requests.get(
             UPSTOX_V3_LTP_URL,
@@ -346,13 +370,9 @@ def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[fl
             data = (resp.json() or {}).get("data")
             for entry in _extract_quote_entries(data, instrument_key):
                 vol = int(float(entry.get("volume") or 0))
-                for cand in (entry.get("last_price"), entry.get("cp")):
+                for cand in (entry.get("last_price"), entry.get("cp"), entry.get("ctsVwap")):
                     if is_valid_ltp(cand, ref=ref_ltp):
-                        ltp = round(float(cand), 2)
-                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_LTP", instrument_key, ltp, vol)
-                        return ltp, vol, "V3_LTP"
-        elif resp.status_code in (401, 403, 429):
-            logger.warning("Upstox V3 LTP HTTP %s for %s", resp.status_code, instrument_key)
+                        return round(float(cand), 2), vol, "V3_LTP"
     except Exception as exc:
         logger.warning("V3 LTP err for %s: %s", instrument_key, exc)
 
@@ -372,20 +392,16 @@ def _fetch_option_quote_v3(instrument_key: str, token: str, ref_ltp: Optional[fl
                 vol = int(float(entry.get("volume") or live_ohlc.get("volume") or 0))
                 for candidate in (
                     entry.get("last_price"),
+                    entry.get("ctsVwap"),
                     live_ohlc.get("close"),
                     prev_ohlc.get("close"),
                     ohlc.get("close"),
                 ):
                     if is_valid_ltp(candidate, ref=ref_ltp):
-                        ltp = round(float(candidate), 2)
-                        logger.info("OPT_QUOTE %s ltp=%.2f vol=%d src=V3_OHLC", instrument_key, ltp, vol)
-                        return ltp, vol, "V3_OHLC"
-        elif resp.status_code in (401, 403, 429):
-            logger.warning("Upstox V3 OHLC HTTP %s for %s", resp.status_code, instrument_key)
+                        return round(float(candidate), 2), vol, "V3_OHLC"
     except Exception as exc:
         logger.warning("V3 OHLC err for %s: %s", instrument_key, exc)
 
-    logger.warning("LTP_MISS %s (both V3 LTP & OHLC returned no valid price)", instrument_key)
     return None, 0, "MISS"
 
 
@@ -462,19 +478,19 @@ def _select_option_contract(
     if spot <= 0.0:
         return None
     atm = round(spot / step) * step
-
-    if side == "CE":
-        candidate_strikes = [atm + step, atm + 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm - step, atm, atm + step]
-    else:
-        candidate_strikes = [atm - step, atm - 2 * step, atm] if moneyness == "SLIGHT_OTM" else [atm + step, atm, atm - step]
+    candidate_strikes = (
+        [atm + step, atm + 2 * step, atm] if (side == "CE" and moneyness == "SLIGHT_OTM")
+        else [atm - step, atm - 2 * step, atm] if (side != "CE" and moneyness == "SLIGHT_OTM")
+        else [atm - step, atm, atm + step] if side == "CE"
+        else [atm + step, atm, atm - step]
+    )
 
     contracts = _fetch_upstox_contracts(symbol, token)
     today = now_ist.date()
-    # Hardcoded expiry rule (no os.getenv toggles): nearest active contract, same-day allowed
+    # Hardcoded expiry rule (no os.getenv toggles)
     allow_same_day = True
     expiry_pref = "NEAREST"
     chosen_date, chosen_iso = _pick_active_expiry(contracts, today, allow_same_day=allow_same_day, preference=expiry_pref)
-
     if chosen_date is not None:
         expiry_label = chosen_date.strftime("%d%b%y").upper()
         dte = max((chosen_date - today).days, 0)
@@ -485,18 +501,15 @@ def _select_option_contract(
 
     iv = float(proposal.get("iv") or 0.18)
     d_min, d_max = MONEYNESS_DELTA_BOUNDS.get(moneyness, (0.25, 0.70))
-
     best: Optional[Dict[str, Any]] = None
     best_score = -1e9
-    matched_count = 0
+
     for strike in candidate_strikes:
         strike_f = float(strike)
         matched = next(
             (c for c in expiry_contracts if float(c.get("strike_price", -1)) == strike_f and str(c.get("instrument_type", "")).upper() == side),
             None,
         )
-        if matched:
-            matched_count += 1
         inst_key = str((matched or {}).get("instrument_key") or f"PAPER|{symbol}|{int(strike)}|{side}")
         live_ltp, opt_vol, _ = _fetch_option_quote_v3(inst_key, token) if matched else (None, 0, "NO_MATCH")
         if not is_valid_ltp(live_ltp):
@@ -526,11 +539,6 @@ def _select_option_contract(
                 "moneyness": moneyness,
                 "instrument_key": inst_key,
             }
-    if not best:
-        logger.info(
-            "SKIP %s: no eligible contract with live LTP/cash/theta (contracts=%d exp=%s matched=%d spot=%.2f cash=%.2f exec_mode=%s)",
-            symbol, len(contracts), chosen_iso or expiry_label, matched_count, spot, cash_available, exec_mode,
-        )
     return best
 
 
@@ -541,15 +549,7 @@ def _load_proposals(proposals_path: Path) -> List[Dict[str, Any]]:
         raw = json.loads(proposals_path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             return []
-        expected_keys = ("adx_10", "supertrend_dir", "volume_ratio", "pdh", "pdl")
-        normalized: List[Dict[str, Any]] = []
-        for item in raw:
-            if isinstance(item, dict):
-                missing = [k for k in expected_keys if k not in item]
-                if missing:
-                    logger.warning("Producer payload missing optional keys for %s: %s", item.get("symbol"), ", ".join(missing))
-                normalized.append(normalize_market_payload(item, fii_dump_days=0))
-        return normalized
+        return [normalize_market_payload(item, fii_dump_days=0) for item in raw if isinstance(item, dict)]
     except Exception:
         return []
 
@@ -562,6 +562,8 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
     today = datetime.now(IST).strftime("%Y-%m-%d")
     base = {
         "date": today,
+        "run_id": uuid.uuid4().hex[:12],
+        "updated_epoch": int(time.time()),
         "starting_capital": capital_default,
         "cash": capital_default,
         "gross_pnl": 0.0,
@@ -573,6 +575,7 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
         "total_trades": 0,
         "open_positions": [],
         "executions": [],
+        "idempotency_keys": [],
         "last_trade_ts": {},
         "last_sig": "",
         "last_card_ts": 0.0,
@@ -598,19 +601,21 @@ def _load_state(state_path: Path, capital_default: float) -> Dict[str, Any]:
 
 def _save_state(state_path: Path, state: Dict[str, Any]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
+    state["updated_epoch"] = int(time.time())
     if state_path.exists():
         try:
             existing = json.loads(state_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(existing, dict)
-                and existing.get("date") == state.get("date")
-                and int(existing.get("total_trades") or 0) > 0
-                and int(state.get("total_trades") or 0) == 0
-                and not existing.get("executions")
-                and not state.get("executions")
-            ):
-                logger.warning("Blocked empty state overwrite for %s", state.get("date"))
-                return
+            if isinstance(existing, dict) and existing.get("date") == state.get("date"):
+                existing_trades = int(existing.get("total_trades") or 0)
+                new_trades = int(state.get("total_trades") or 0)
+                existing_execs = existing.get("executions") or []
+                new_execs = state.get("executions") or []
+                if existing_trades > 0 and new_trades == 0 and not new_execs:
+                    logger.warning("Blocked blank state overwrite for %s (existing_trades=%d)", state.get("date"), existing_trades)
+                    return
+                if existing_execs and not new_execs and new_trades == 0:
+                    logger.warning("Blocked executions wipe for %s", state.get("date"))
+                    return
         except Exception:
             pass
     tmp_path = state_path.with_suffix(".tmp")
@@ -624,32 +629,39 @@ def _should_send_card(state: Dict[str, Any], caption: str, img_path: str) -> boo
     digest = hashlib.sha256(f"{caption}|{size}".encode("utf-8")).hexdigest()
     hashes = list(state.get("last_card_hashes") or [])
     if digest in hashes[-10:]:
-        logger.info("TG sendPhoto skipped: duplicate card fingerprint")
         return False
     hashes.append(digest)
     state["last_card_hashes"] = hashes[-100:]
     return True
 
 
-def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> None:
+def _send_telegram_photo(bot_token: str, chat_ids: List[str], img_path: str, caption: str) -> Dict[str, bool]:
+    results: Dict[str, bool] = {}
     if not bot_token or not chat_ids:
-        logger.info("TG sendPhoto skipped: missing token or chat targets")
-        return
+        return results
     p = Path(img_path)
     if not p.exists() or p.stat().st_size == 0:
-        logger.warning("TG sendPhoto skipped: missing or empty image %s", img_path)
-        return
+        return results
     url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
     for cid in chat_ids:
-        try:
-            with open(p, "rb") as fh:
-                resp = requests.post(url, data={"chat_id": cid.strip(), "caption": caption[:1024]}, files={"photo": fh}, timeout=25)
-            if resp.status_code != 200:
-                logger.warning("TG sendPhoto HTTP %s for %s: %s", resp.status_code, cid, resp.text[:200])
-            else:
-                logger.info("TG sendPhoto HTTP 200 for %s", cid)
-        except Exception as exc:
-            logger.warning("TG sendPhoto failed for %s: %s", cid, exc)
+        ok = False
+        for attempt in range(3):
+            try:
+                with open(p, "rb") as fh:
+                    resp = requests.post(url, data={"chat_id": cid.strip(), "caption": caption[:1024]}, files={"photo": fh}, timeout=25)
+                if resp.status_code == 200:
+                    ok = True
+                    break
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 ** attempt)
+                    continue
+                logger.warning("TG sendPhoto HTTP %s for %s", resp.status_code, cid)
+                break
+            except Exception as exc:
+                logger.warning("TG sendPhoto attempt %d failed for %s: %s", attempt + 1, cid, exc)
+                time.sleep(2 ** attempt)
+        results[cid] = ok
+    return results
 
 
 def _build_plan_breakdown(executions: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -700,8 +712,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     min_conv = float(os.getenv("ROYAL_MIN_CONV", "60.0"))
     allow_entries = _parse_bool(os.getenv("ROYAL_ALLOW_NEW_ENTRIES"), True)
 
-    sq_parts = os.getenv("ROYAL_SQUARE_OFF_TIME", "15:15").split(":")
-    square_off_hhmm = (int(sq_parts[0]), int(sq_parts[1]))
+    # Strict 15:15 IST square-off cutoff
+    square_off_hhmm = (15, 15)
 
     data_token = (os.getenv("UPSTOX_ACCESS_TOKEN") or "").strip()
     sandbox_token = (os.getenv("UPSTOX_SANDBOX_TOKEN") or "").strip()
@@ -717,6 +729,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             if x and x.strip()
         )
     )
+
+    if stage in ("MORNING", "BRIEF") or (hhmm == (9, 10) and data_token):
+        _check_upstox_auth(data_token, tg_token, tg_targets)
 
     is_trading_day, cal_reason = _is_nse_trading_day(now)
     market_status = "CLOSED" if stage == "EOD" else cal_reason
@@ -759,6 +774,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     force_square_off = (stage == "EOD") or (not is_trading_day) or (hhmm >= square_off_hhmm)
     remaining_positions: List[Dict[str, Any]] = []
     unrealized = 0.0
+    idem_set = set(state.get("idempotency_keys") or [])
 
     for pos in state["open_positions"]:
         inst_key = str(pos.get("instrument_key") or "")
@@ -777,7 +793,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         if force_square_off:
             should_exit = True
             exit_status = "SQUARED_OFF"
-            exit_reason = "EOD_OR_HOLIDAY"
+            exit_reason = "EOD_1515_OR_HOLIDAY"
         elif use_plan_b_exits:
             should_exit, exit_reason = check_plan_b_exit(float(pos["entry_ltp"]), peak, ltp)
             if should_exit:
@@ -786,17 +802,19 @@ def main(argv: Optional[List[str]] = None) -> None:
             sym_plan = RULE_A_INDEX_PLAN.get(str(pos.get("symbol") or "").upper())
             base_trail = float(pos.get("trail_pct") or (sym_plan.base_trail_pct if sym_plan else TRAILING_STOP_PCT))
             trail_pct = max(LONG_RUN_TRAILING_STOP_PCT, base_trail) if pos.get("long_run") else base_trail
-            trail_stop = peak * (1.0 - trail_pct / 100.0)
-            if ltp <= trail_stop:
+            if ltp <= peak * (1.0 - trail_pct / 100.0):
                 should_exit = True
                 exit_reason = f"TRAIL_{trail_pct:.1f}%"
 
         if should_exit:
-            if exec_mode == "SANDBOX" and sandbox_token and not inst_key.startswith("PAPER|"):
+            exit_key = f"{today_str}|{pos['symbol']}|{pos.get('contract')}|EXIT|{stage}"
+            if exec_mode == "SANDBOX" and sandbox_token and not inst_key.startswith("PAPER|") and exit_key not in idem_set:
                 _place_sandbox_order_v3(inst_key, int(pos["qty"]), "SELL", sandbox_token, "ROYAL_EXIT")
+                idem_set.add(exit_key)
             sell_turnover = ltp * int(pos["qty"])
             sell_charges = _calc_trade_charges(str(pos["symbol"]), "SELL", sell_turnover)
             _accumulate_charges(state["charges_summary"], sell_charges)
+            entry_fee = float(pos.get("entry_fee") or 0.0)
             exit_metrics = compute_eod_exit_metrics(pos, live_ltp, sell_charges["total"])
             gross_trade_pnl = float(exit_metrics["gross_pnl"])
             net = float(exit_metrics["net_pnl"])
@@ -804,7 +822,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             state["fees_paid"] = float(state["charges_summary"]["total"])
             state["gross_pnl"] = round(float(state.get("gross_pnl", 0.0)) + gross_trade_pnl, 2)
             state["realized_pnl"] = round(float(state["realized_pnl"]) + net, 2)
-            reason_suffix = f" {exit_reason}" if exit_reason else ""
             state["executions"].append({
                 "symbol": pos["symbol"],
                 "side": pos["side"],
@@ -813,10 +830,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "net_pnl": net,
                 "order_id": pos["order_id"],
                 "detail": (
-                    f"exit @{ltp:.2f} net={net:+.2f}{reason_suffix} "
-                    f"fee=INR {sell_charges['total']:.2f} (brok={sell_charges['brokerage']:.2f} "
-                    f"stt={sell_charges['stt']:.2f} exch={sell_charges['exchange_txn']:.2f} "
-                    f"sebi={sell_charges['sebi_ipft']:.2f} gst={sell_charges['gst']:.2f})"
+                    f"exit @{ltp:.2f} net={net:+.2f} {exit_reason} "
+                    f"fee=INR {(sell_charges['total'] + entry_fee):.2f} (exit_fee={sell_charges['total']:.2f})"
                 ),
             })
         else:
@@ -824,7 +839,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             remaining_positions.append(pos)
 
     state["open_positions"] = remaining_positions
-    if force_square_off:
+    if force_square_off and not state["open_positions"]:
         state["squared_off"] = True
 
     total_pnl = float(state["realized_pnl"]) + unrealized
@@ -832,9 +847,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         state["daily_loss_halted"] = True
 
     _, rule_a_entries, rule_a_long_run = get_rule_a_window(now)
-    can_enter = stage == "CYCLE" and allow_entries and is_trading_day and rule_a_entries and ((9, 15) <= hhmm < square_off_hhmm) and not state.get("daily_loss_halted")
-    if not can_enter:
-        logger.info("Entries blocked: stage=%s allow=%s open_day=%s rule_a_entries=%s hhmm=%s halted=%s", stage, allow_entries, is_trading_day, rule_a_entries, hhmm, state.get("daily_loss_halted"))
+    can_enter = (
+        stage == "CYCLE"
+        and allow_entries
+        and is_trading_day
+        and rule_a_entries
+        and ((9, 15) <= hhmm < square_off_hhmm)
+        and not state.get("daily_loss_halted")
+    )
     executed_this_tick = 0
     open_symbols = {str(p["symbol"]).upper() for p in state["open_positions"]}
     current_exposure = sum(float(p["entry_ltp"]) * int(p["qty"]) for p in state["open_positions"])
@@ -857,22 +877,22 @@ def main(argv: Optional[List[str]] = None) -> None:
                 p["conv"] = float(p.get("conv", 0.0)) + float(news_ctx.get("conviction_boost") or 0.0)
             choice = auto_select_strategy(p, now_ts=now_ts, rule_a_long_run=rule_a_long_run, long_run_trail_pct=LONG_RUN_TRAILING_STOP_PCT)
             if not choice.approved:
-                logger.info("SKIP %s router rejected: %s", sym, choice.reason)
                 continue
             plan_cfg = RULE_A_INDEX_PLAN.get(sym)
             adx_val = float(p.get("adx_10") or 0.0)
             if choice.plan_name != "PLAN_C_SHOCK" and plan_cfg and plan_cfg.min_adx > 0.0 and adx_val > 0.0 and adx_val < plan_cfg.min_adx:
-                logger.info("SKIP %s low ADX %.2f < %.2f", sym, adx_val, plan_cfg.min_adx)
                 continue
             cinfo = _select_option_contract(sym, choice.side, choice.moneyness_bucket, p, now, float(state["cash"]), data_token, exec_mode=exec_mode)
             if not cinfo:
                 continue
             qty, prem = int(cinfo["qty"]), float(cinfo["premium"])
+            entry_key = f"{today_str}|{sym}|{cinfo['strike']}|{choice.side}|ENTRY"
+            if entry_key in idem_set:
+                continue
             notional = qty * prem
             buy_charges = _calc_trade_charges(sym, "BUY", notional)
             sym_exposure = sum(float(x["entry_ltp"]) * int(x["qty"]) for x in state["open_positions"] if str(x.get("symbol", "")).upper() == sym)
             if (current_exposure + notional) > max_exposure or (sym_exposure + notional) > max_per_index_exposure or (notional + buy_charges["total"]) > float(state["cash"]):
-                logger.info("SKIP %s exposure/cash limit (tot=%.0f/%.0f sym=%.0f/%.0f cash=%.0f)", sym, current_exposure + notional, max_exposure, sym_exposure + notional, max_per_index_exposure, float(state["cash"]))
                 continue
             order_id = f"PAP-{sym}-{int(time.time() * 1000) % 1000000}"
             status = "PAPER_EXEC"
@@ -881,6 +901,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 if oid:
                     order_id = oid
                     status = "SANDBOX_EXEC"
+            idem_set.add(entry_key)
             _accumulate_charges(state["charges_summary"], buy_charges)
             state["cash"] = float(state["cash"]) - notional - buy_charges["total"]
             state["fees_paid"] = float(state["charges_summary"]["total"])
@@ -897,27 +918,34 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "plan_name": choice.plan_name,
                 "net_pnl": 0.0,
                 "order_id": order_id,
-                "detail": (
-                    f"{cinfo['contract']} qty={qty} @{prem:.2f} vol={cinfo.get('volume', 0)} [{choice.plan_name}] "
-                    f"fee=INR {buy_charges['total']:.2f} (brok={buy_charges['brokerage']:.2f} "
-                    f"exch={buy_charges['exchange_txn']:.2f} stamp={buy_charges['stamp_duty']:.2f} "
-                    f"sebi={buy_charges['sebi_ipft']:.2f} gst={buy_charges['gst']:.2f})"
-                ),
+                "detail": f"{cinfo['contract']} qty={qty} @{prem:.2f} [{choice.plan_name}] fee=INR {buy_charges['total']:.2f}",
             })
             base_trail = float(plan_cfg.base_trail_pct) if plan_cfg else TRAILING_STOP_PCT
             state["open_positions"].append({
-                "symbol": sym, "side": choice.side, "qty": qty, "contract": cinfo["contract"],
-                "instrument_key": cinfo["instrument_key"], "entry_ltp": prem, "peak_ltp": prem,
-                "last_ltp": prem, "long_run": choice.long_run, "plan_name": choice.plan_name,
-                "use_plan_b_exits": choice.use_plan_b_exits, "trail_pct": base_trail, "order_id": order_id,
+                "symbol": sym,
+                "side": choice.side,
+                "qty": qty,
+                "contract": cinfo["contract"],
+                "instrument_key": cinfo["instrument_key"],
+                "entry_ltp": prem,
+                "peak_ltp": prem,
+                "last_ltp": prem,
+                "entry_fee": buy_charges["total"],
+                "long_run": choice.long_run,
+                "plan_name": choice.plan_name,
+                "use_plan_b_exits": choice.use_plan_b_exits,
+                "trail_pct": base_trail,
+                "order_id": order_id,
             })
 
+    state["idempotency_keys"] = list(idem_set)[-200:]
     state["unrealized_pnl"] = round(unrealized, 2)
     state["pnl"] = round(float(state["realized_pnl"]) + unrealized, 2)
     state["fees_paid"] = float(state["charges_summary"]["total"])
-    state["executions"] = state["executions"][-20:]
+    state["executions"] = state["executions"][-25:]
 
-    if force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD"):
+    should_render_card = force_card or executed_this_tick > 0 or (now_ts - float(state.get("last_card_ts", 0.0))) >= 900 or stage in ("MORNING", "BRIEF", "EOD")
+    if should_render_card:
         cs = state["charges_summary"]
         charges_abs = 0.0 if abs(float(cs["total"])) < 0.005 else float(cs["total"])
         charges_str = f"-{charges_abs:.2f}" if charges_abs > 0 else "0.00"
@@ -931,10 +959,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         eod_summary_text = ""
         if stage == "EOD":
             eod_summary_text = (
-                f"Trades={state['total_trades']}/{max_trades} | Plans={plan_summary_str} | "
-                f"GrossPnL=INR {gross_total:+.2f} | TotalCharges=INR {charges_abs:.2f} "
-                f"(Brok={cs['brokerage']:.2f}, STT={cs['stt']:.2f}, Exch={cs['exchange_txn']:.2f}, "
-                f"Stamp={cs['stamp_duty']:.2f}, SEBI/IPFT={cs['sebi_ipft']:.2f}, GST={cs['gst']:.2f}) | "
+                f"OpenLeft={len(state['open_positions'])} | Trades={state['total_trades']}/{max_trades} | "
+                f"Plans={plan_summary_str} | GrossPnL=INR {gross_total:+.2f} | TotalCharges=INR {charges_abs:.2f} | "
                 f"NetPnL=INR {net_total:+.2f} | CapLeft=INR {remaining_capital:,.2f}"
             )
             executions_for_card.append({
@@ -949,9 +975,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             "title": "ROYAL BOT REDDY — LIVE PAPER AUDIT",
             "timestamp_ist": ts_full,
             "subtitle": (
-                f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | "
+                f"Mode={exec_mode} | Stage={stage} | NSE={market_status} | Open={len(state['open_positions'])} | "
                 f"CapLeft: INR {remaining_capital:,.2f} | Trades: {state['total_trades']}/{max_trades} | "
-                f"Gross: {gross_total:+.2f} | Charges: {charges_str} | Net: {net_total:+.2f}"
+                f"Net: {net_total:+.2f}"
             ),
             "exec_mode": exec_mode,
             "capital": state["starting_capital"],
@@ -963,7 +989,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         img_path = render_audit_card(str(card_path), card_payload)
         caption = (
             f"Royal Bot ({ts_full}, {exec_mode}/{market_status}) "
-            f"Gross={gross_total:+.2f} Charges={charges_str} "
+            f"Open={len(state['open_positions'])} Gross={gross_total:+.2f} Charges={charges_str} "
             f"NetPnL={net_total:+.2f} CapLeft=INR {remaining_capital:,.2f}"
         )
         if eod_summary_text:
@@ -978,12 +1004,10 @@ def main(argv: Optional[List[str]] = None) -> None:
 if __name__ == "__main__":
     if _parse_bool(os.getenv("ROYAL_CONTINUOUS"), False):
         interval = max(5, int(os.getenv("ROYAL_LOOP_INTERVAL_SEC", "15")))
-        end_parts = (os.getenv("ROYAL_END_LOOP_TIME") or "15:30").split(":")
-        end_hhmm = (int(end_parts[0]), int(end_parts[1]))
         while True:
             main()
             now_loop = datetime.now(IST)
-            if (now_loop.hour, now_loop.minute) >= end_hhmm:
+            if (now_loop.hour, now_loop.minute) >= (15, 30):
                 break
             time.sleep(interval)
     else:
