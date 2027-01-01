@@ -22,7 +22,7 @@ on:
           - PAPER
           - SANDBOX
       test_once:
-        description: "Run 1 cycle now (ignores 15:30 IST cutoff for testing)"
+        description: "Run 1 cycle now (ignores 15:15 IST cutoff for testing)"
         required: true
         default: "false"
         type: choice
