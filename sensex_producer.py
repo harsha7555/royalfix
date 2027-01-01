@@ -22,12 +22,14 @@ UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
 PROPOSALS_PATH = Path(os.getenv("ROYAL_PROPOSALS_PATH", "/tmp/royal_proposals.json"))
 BOT_STATE_PATH = Path(os.getenv(f"ROYAL_{SYMBOL}_STATE_PATH", f"/tmp/royal_bot_{SYMBOL.lower()}.json"))
 
+_SESSION = requests.Session()
+
 
 def fetch_own_ohlc_chart(token: str, interval: str = "1d", timeout: int = 8) -> Dict[str, Any]:
     if not token:
         return {"ok": False, "reason": "NO_TOKEN", "symbol": SYMBOL, "underlier_key": UNDERLIER_KEY}
     try:
-        resp = requests.get(
+        resp = _SESSION.get(
             UPSTOX_V3_OHLC_URL,
             params={"instrument_key": UNDERLIER_KEY, "interval": interval},
             headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
@@ -81,7 +83,11 @@ def build_proposal(
     plan_b_signal: str = "",
     ohlc_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    return normalize_proposal({
+    snap = ohlc_snapshot if isinstance(ohlc_snapshot, dict) else {}
+    snap_ltp = float(snap.get("ltp") or 0.0)
+    final_ltp = snap_ltp if snap_ltp > 0.0 else float(ltp or 0.0)
+    final_spot = snap_ltp if snap_ltp > 0.0 else float(spot or 0.0)
+    payload = {
         "symbol": SYMBOL,
         "underlier_key": UNDERLIER_KEY,
         "bot_role": BOT_ROLE,
@@ -89,8 +95,8 @@ def build_proposal(
         "strike_step": STRIKE_STEP,
         "side": side,
         "conv": conv,
-        "ltp": ltp,
-        "spot": spot,
+        "ltp": round(final_ltp, 2),
+        "spot": round(final_spot, 2),
         "iv": iv,
         "volume": volume,
         "volume_ratio": volume,
@@ -111,10 +117,11 @@ def build_proposal(
         "resistance_trendline": resistance_trendline,
         "support_trendline": support_trendline,
         "plan_b_signal": plan_b_signal,
-        "ohlc_snapshot": ohlc_snapshot or {},
+        "ohlc_snapshot": snap,
         "timestamp": time.time(),
         "source": f"UPSTOX_V3_OHLC_{SYMBOL}",
-    })
+    }
+    return normalize_proposal(payload)
 
 
 def save_own_state(proposal: Dict[str, Any]) -> None:
