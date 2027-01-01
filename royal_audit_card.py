@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
@@ -142,7 +142,7 @@ def render_trade_card_png(card: Dict[str, Any], out_path: str, kind: str = "ENTR
         pnl = float(card.get("net_pnl", 0.0))
         pnl_color = (52, 211, 153) if pnl >= 0 else (248, 113, 113)
         headline = f"INR {pnl:+,.2f}"
-        sub_left = f"{card.get('plan_name', 'OPTION_A_A1')} | {card.get('reason', 'EOD_OR_HOLIDAY')}"
+        sub_left = f"{card.get('plan_name', 'OPTION_A_A1')} | {card.get('reason', 'EOD_1515_OR_HOLIDAY')}"
         sub_right = f"Closed @ {_hhmmss_ist(card.get('close_time_ist'))}"
     else:
         title = f"TAKEN: {contract}"
@@ -208,11 +208,10 @@ def render_trade_card_png(card: Dict[str, Any], out_path: str, kind: str = "ENTR
 
 
 def render_audit_card(out_path: str, payload: Dict[str, Any]) -> str:
-    """Backward-compatible wrapper called by bot.py for audit/EOD/morning cards."""
     executions = payload.get("executions") or []
-    rows = executions[-8:] if executions else []
-    W = 1360
-    H = 300 + max(1, len(rows)) * 44 + 70
+    rows = executions[-10:] if executions else []
+    W = 1440
+    H = 300 + max(1, len(rows)) * 44 + 76
 
     img = Image.new("RGB", (W, H), (10, 15, 26))
     draw = ImageDraw.Draw(img)
@@ -250,7 +249,7 @@ def render_audit_card(out_path: str, payload: Dict[str, Any]) -> str:
     box_y0 = 212
     box_y1 = H - 36
     _draw_rounded_box(draw, (32, box_y0, W - 32, box_y1), radius=10, fill=(17, 24, 39), outline=(38, 50, 72), width=1)
-    draw.text((50, box_y0 + 14), "EXECUTIONS & EOD SUMMARY", fill=(148, 163, 184), font=f_tag)
+    draw.text((50, box_y0 + 14), "EXECUTIONS & EOD CHARGES SUMMARY", fill=(148, 163, 184), font=f_tag)
 
     y = box_y0 + 46
     for ex in rows:
